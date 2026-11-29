@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "tool": "openplugin-port 1.0.0-beta",
+  "source": {
+    "format": "aax",
+    "path": "/Library/Application Support/Avid/Audio/Plug-Ins/OpenEQ.aaxplugin",
+    "index": 0,
+    "count": 1,
+    "bundle_id": "com.OpenEQ.OpenEQ"
+  },
+  "plugin": {
+    "name": "OpenEQ",
+    "vendor": "",
+    "version": "1.0.2",
+    "url": "",
+    "email": "",
+    "description": "",
+    "categories": [],
+    "is_instrument": false,
+    "ids": {
+      "clap": null,
+      "vst3": null,
+      "au": null,
+      "aax": null
+    },
+    "buses": [],
+    "channel_layouts": [],
+    "latency_samples": null,
+    "tail_samples": null,
+    "tail_seconds": null,
+    "params": [],
+    "warnings": [
+      "no page table with manID, prodID and plugID in Contents/Resources: the AAX ids are inside the compiled binary and cannot be read without hosting it",
+      "AAX is not hosted: no parameter ranges, buses or latency"
+    ]
+  }
+}

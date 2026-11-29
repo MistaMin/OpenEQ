@@ -35,13 +35,13 @@ OpenEQ 1.0.3 Beta ships for macOS, Windows and Linux. On macOS it comes as a sig
 | LV2 | `/Library/Audio/Plug-Ins/LV2/OpenEQ.lv2` |
 | AAX (Pro Tools) | `/Library/Application Support/Avid/Audio/Plug-Ins/OpenEQ.aaxplugin` |
 
-Run the installer and choose the formats you want. There is no Standalone application in this release (it can be built from source but has no application icon yet), 
+Run the installer and choose the formats you want. There is no Standalone application in this release (it can be built from source but has no application icon yet).
 
 **Windows** (10 or later, x64): run `OpenEQ-1.0.3-windows-x64-setup.exe`. It installs VST3, CLAP and LV2 under `C:\Program Files\Common Files`. The installer is not code-signed.
 
 **Linux** (x86_64): `OpenEQ-1.0.3-linux-x86_64.tar.gz` holds VST3, CLAP and LV2 under `usr/lib`. Unpack it from `/`, or copy the folders to `~/.vst3`, `~/.clap` and `~/.lv2`.
 
-The Windows and Linux builds have been checked with automated validators only.
+The Windows and Linux builds have been checked with automated tests and validators only.
 
 OpenEQ has a stereo main input and output and an optional stereo (or mono) sidechain input named "Sidechain". The sidechain feeds the External detector and relative sources of the dynamics, the SC switch of the resonance suppressor, and the SIDE analyzer view.
 
@@ -449,7 +449,7 @@ Not parameters, and not saved: MONITOR, frequency audition, detector LISTEN, the
 
 ## Host notes
 
-- **Formats:** Audio Unit and VST3 on macOS 64-bit hosts. Standalone is not part of this release.
+- **Formats:** Audio Unit, VST3, CLAP, LV2 and AAX on macOS; VST3, CLAP and LV2 on Windows (x64) and Linux (x86_64). Standalone is not part of this release.
 - **Latency:** OpenEQ reports its latency to the host every time it changes (see Processing modes). Hosts that compensate plug-in delay need that to stay aligned; some hosts apply a new latency only when playback restarts.
 - **Sidechain:** route a mono or stereo signal to the "Sidechain" input to use External detection, the suppressor's SC switch and the SIDE view. With host double precision the external sidechain is not used (see Known issues).
 - **Offline rendering:** Render quality and Render oversampling apply only when the host renders offline. Leave both on Realtime to render exactly what you hear.
@@ -471,6 +471,9 @@ These are known in OpenEQ 1.0.3 Beta (the same list as the release notes, plus o
 - Auto Gain can step by several dB within a few samples when a band gain changes.
 - The WATER and SPEC 3D views can take longer to draw than the display update interval at large window sizes.
 - With split or lookahead on, the suppressor's sidechain key runs slightly early.
+- Windows and Linux builds are checked with automated tests and validators only; they have not been tried in a host.
+- CLAP: a restored session or typed value can differ from the saved one in the last digits on some frequency controls.
+- LV2: some hosts do not reset the plugin between playbacks, so the first moments can depend on what was played before. Offline renders start clean; realtime renders and live playback can still differ.
 - Some tooltips do not match the control ranges (for example OUTPUT and SIDE say -30 to +30 dB and SCALE says 0% to 200%; the ranges in this manual are the real ones). The default Output Gain can read "-0.0".
 - The RMS and input level bars depend on the host buffer size.
 - Automated validators can time out under heavy machine load; raise their time limit.
@@ -487,4 +490,4 @@ Copyright (c) 2026 Marcos Quirino Deida.
 - **Official binaries:** the official compiled OpenEQ plug-ins and installers are freeware under the OpenEQ Binary Freeware License (`BINARY_LICENSE.txt`). You may use them free of charge, including for commercial work, under the terms in that file.
 - **Third-party components:** OpenEQ is built with third-party libraries under their own licences. They are listed with their licence texts in `THIRD_PARTY_LICENSES.md`, which ships with every release.
 
-VST is a trademark of Steinberg Media Technologies GmbH. Audio Units is a trademark of Apple Inc. macOS is a trademark of Apple Inc. All other trademarks are the property of their respective owners.
+VST is a trademark of Steinberg Media Technologies GmbH. Audio Units is a trademark of Apple Inc. AAX and Pro Tools are trademarks of Avid Technology, Inc. macOS is a trademark of Apple Inc. All other trademarks are the property of their respective owners.

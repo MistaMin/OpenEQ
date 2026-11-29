@@ -28,7 +28,7 @@ SHA-256 files and the manifest are on the [release page](https://github.com/Mist
 
 The macOS installer is signed with a Developer ID and notarized by Apple; its AAX is signed for Pro Tools. The Windows installer is **not code-signed**, so Windows may warn before running it. On Linux, unpack the archive from `/` or copy the plug-in folders to `~/.vst3`, `~/.clap` and `~/.lv2`.
 
-Not in this release: the Standalone app (it has no icon yet). On macOS it has been tested in two hosts and, for AAX, on one mono track in Pro Tools. The Windows and Linux builds are new: they passed automated plug-in validators only and have not been tried in a host.
+Not in this release: the Standalone app (it has no icon yet). On macOS it has been tested in two hosts. The 1.0.3 AAX has not been tried in Pro Tools (an earlier version was, on one mono track). The Windows and Linux builds are new: they passed automated tests and plug-in validators only and have not been tried in a host.
 
 ## User guide
 

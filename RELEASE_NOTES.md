@@ -33,16 +33,17 @@ This is a beta. Save your sessions and report reproducible problems with the hos
 
 ## Checks this release passed
 
-- macOS: regression suite 59 of 59 (Release); `auval`; VST3 and Audio Unit validators at strictness 10; CLAP validator (two rounding tests excluded, see Known issues); AAX validator 5 of 6.
-- macOS host: the CLAP loads, renders, keeps its values over save and reopen and survives editor open/close cycles. The LV2 loads and renders, and after reopening a project that set every parameter, the audio and the saved values match and the host shows the restored values.
-- Windows and Linux: VST3 validator at strictness 10 and the CLAP validator, on automated build machines. No host testing.
-- Not repeated for 1.0.3: full parameter sweeps, the on-screen visual sweep and the instance menu tests in a host.
+- macOS: regression suite, 63 sections (Release); `auval`; VST3 and Audio Unit validators at strictness 10; CLAP validator (two rounding tests excluded, see Known issues); AAX validator 5 of 6 on the signed build (the page-table test fails, see Known issues).
+- macOS host: VST3, Audio Unit, CLAP and LV2 load, render, keep their values over save and reopen and survive editor open/close cycles. With every parameter set, 20 repeated offline renders of the VST3 and of the LV2 were identical.
+- macOS host, VST3 parameter sweeps with the editor closed: every parameter changes the sound or is on a written list of exceptions, and state survives save and reopen.
+- Windows and Linux: regression suite, VST3 validator at strictness 10 and the CLAP validator, on automated build machines. No host testing.
+- Not repeated for 1.0.3: the on-screen visual sweep and the instance menu tests in a host.
 
 See the changelog for the full list. Nobody has yet listened to the newer audio paths in a long session.
 
 ## Known issues
 
-- Windows and Linux: new builds, checked with automated validators only; not tried in a host, and the regression suite does not run there.
+- Windows and Linux: new builds, checked with automated tests and validators only; not tried in a host.
 - CLAP: a restored session or typed value can differ from the saved one in the last digits on some frequency controls.
 - LV2: some hosts do not reset the plugin between playbacks, so the first moments can depend on what was played before. Offline renders now start clean; realtime renders and live playback are unchanged.
 - Settings and theme changes can take up to a second to show on the graph.
@@ -55,7 +56,7 @@ See the changelog for the full list. Nobody has yet listened to the newer audio 
 - The WATER and SPEC 3D views can take longer to draw than the display update interval at large window sizes.
 - With split or lookahead on, the suppressor's sidechain key runs slightly early.
 - DRIVE is gentle: at 100% a -20 dBFS sine is about 2 dB lower with mild saturation.
-- Pro Tools: tested with one mono track only (insert, editor, output, bypass, save and reopen, reset). Automation, bounce, stereo tracks, other sample rates and GUI scales were not tested. One reopen restored OUTPUT at -24 dB and was not reproduced.
+- Pro Tools: the 1.0.3 AAX has not been tried in Pro Tools. An earlier version was tested with one mono track only (insert, editor, output, bypass, save and reopen, reset). Automation, bounce, stereo tracks, other sample rates and GUI scales were not tested. One reopen restored OUTPUT at -24 dB and was not reproduced.
 - The AAX has no page tables (the AAX validator reports that test as failed); control surfaces map parameters by default order.
 - Some tooltips do not match the control ranges; default Output Gain can read "-0.0".
 - The RMS and input level bars depend on the host buffer size.
