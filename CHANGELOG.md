@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.0
+
+- The first packages of the Rust build in `rust/openeq`, for testing only. The build in `Source/` stays at 1.0.3 Beta; use that one for normal work.
+- Audio Unit, VST3, CLAP, LV2 and AAX on macOS 11 or later (universal); VST3, CLAP and LV2 on Windows (x64) and Linux (x86_64). No Standalone.
+- Same parameters, editor layout and controls as 1.0.3.
+- Known issue: Digital+ Steps does not take effect when changed.
+- Ported before several of the 1.0.3 fixes below; they have not been checked in this build, and some settings sound different from 1.0.3. See the [1.1.0 release notes](https://github.com/MistaMin/OpenEQ/releases/tag/v1.1.0).
+
 ## 1.0.3 Beta
 
 - Fix: an offline render that starts again without the host resetting the plugin (seen with LV2) no longer carries filter, dynamics or suppressor state over from the last render.
