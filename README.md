@@ -26,6 +26,8 @@
 
 SHA-256 files and the manifest are on the [release page](https://github.com/MistaMin/OpenEQ/releases/tag/v1.0.3).
 
+**Experimental: 1.1.0**, the Rust build in [`rust/openeq`](rust/openeq), for testing only: [macOS](https://github.com/MistaMin/OpenEQ/releases/download/v1.1.0/OpenEQ-1.1.0-macos.pkg) (Audio Unit, VST3, CLAP, LV2, AAX; macOS 11 or later), [Windows](https://github.com/MistaMin/OpenEQ/releases/download/v1.1.0/OpenEQ-1.1.0-windows-x64-setup.exe), [Linux](https://github.com/MistaMin/OpenEQ/releases/download/v1.1.0/OpenEQ-1.1.0-linux-x86_64.tar.gz). Its sound differs from 1.0.3 in some settings (Digital+ Steps does not apply when changed); see its [release notes](https://github.com/MistaMin/OpenEQ/releases/tag/v1.1.0).
+
 The macOS installer is signed with a Developer ID and notarized by Apple; its AAX is signed for Pro Tools. The Windows installer is **not code-signed**, so Windows may warn before running it. On Linux, unpack the archive from `/` or copy the plug-in folders to `~/.vst3`, `~/.clap` and `~/.lv2`.
 
 Not in this release: the Standalone app (it has no icon yet). On macOS it has been tested in two hosts. The 1.0.3 AAX has not been tried in Pro Tools (an earlier version was, on one mono track). The Windows and Linux builds are new: they passed automated tests and plug-in validators only and have not been tried in a host.
