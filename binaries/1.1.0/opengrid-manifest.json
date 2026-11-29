@@ -1,0 +1,97 @@
+{
+ "schema": 2,
+ "plugin": "OpenEQ",
+ "version": "1.1.0",
+ "released": "2026-11-29",
+ "highlights": [
+  "Experimental Rust build, for testing only",
+  "Audio Unit, VST3, CLAP, LV2 and AAX on macOS 11 or later",
+  "Known issue: Digital+ Steps does not apply when changed"
+ ],
+ "archives": [
+  {
+   "os": "macos",
+   "arch": [
+    "arm64",
+    "x86_64"
+   ],
+   "min_os": "11.0",
+   "build_class": "modern",
+   "installs": [
+    {
+     "format": "au",
+     "path": "Library/Audio/Plug-Ins/Components/OpenEQ.component"
+    },
+    {
+     "format": "vst3",
+     "path": "Library/Audio/Plug-Ins/VST3/OpenEQ.vst3"
+    },
+    {
+     "format": "clap",
+     "path": "Library/Audio/Plug-Ins/CLAP/OpenEQ.clap"
+    },
+    {
+     "format": "lv2",
+     "path": "Library/Audio/Plug-Ins/LV2/OpenEQ.lv2"
+    },
+    {
+     "format": "aax",
+     "path": "Library/Application Support/Avid/Audio/Plug-Ins/OpenEQ.aaxplugin"
+    }
+   ],
+   "name": "OpenEQ-1.1.0-macos.pkg",
+   "size": 21312414,
+   "sha256": "8e26237b5646aeab2de8bdd7700d45fb36f7e70e759ab4725d477934c3481efd"
+  },
+  {
+   "os": "windows",
+   "arch": [
+    "x64"
+   ],
+   "min_os": "10.0",
+   "build_class": "modern",
+   "installs": [
+    {
+     "format": "vst3",
+     "path": "Common Files/VST3/OpenEQ.vst3"
+    },
+    {
+     "format": "clap",
+     "path": "Common Files/CLAP/OpenEQ.clap"
+    },
+    {
+     "format": "lv2",
+     "path": "Common Files/LV2/OpenEQ.lv2"
+    }
+   ],
+   "name": "OpenEQ-1.1.0-windows-x64-setup.exe",
+   "size": 3626049,
+   "sha256": "5f189052dbeb0da089cd3544589f5219d814a60b98a4d5baf90f60a9387697ff"
+  },
+  {
+   "os": "linux",
+   "arch": [
+    "x86_64"
+   ],
+   "min_os": "22.04",
+   "build_class": "modern",
+   "installs": [
+    {
+     "format": "vst3",
+     "path": "usr/lib/vst3/OpenEQ.vst3"
+    },
+    {
+     "format": "clap",
+     "path": "usr/lib/clap/OpenEQ.clap"
+    },
+    {
+     "format": "lv2",
+     "path": "usr/lib/lv2/OpenEQ.lv2"
+    }
+   ],
+   "name": "OpenEQ-1.1.0-linux-x86_64.tar.gz",
+   "size": 9095433,
+   "sha256": "a501609b9e62f30e94b0f27b85f8ae2dc6f197ed62548e09f33ae6fca4ceee69"
+  }
+ ]
+}
