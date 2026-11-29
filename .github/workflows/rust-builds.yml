@@ -1,0 +1,145 @@
+# Windows and Linux builds of the Rust port. Started by hand: gh workflow run rust-builds.yml
+name: rust-builds
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  PLUGINVAL: v1.0.4
+  CLAPVAL: "0.4.1"
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: OpenEQ }
+      # Cargo takes the SDK's crates at the revision in Cargo.toml; the shells come from a checkout of it.
+      - name: Read the OpenPluginSDK revision
+        id: sdk
+        run: |
+          rev="$(sed -n 's/^openplugin = .*rev = "\([0-9a-f]*\)".*/\1/p' OpenEQ/rust/openeq/Cargo.toml | head -n 1)"
+          [ -n "$rev" ]
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with: { repository: MistaMin/OpenPluginSDK, ref: "${{ steps.sdk.outputs.rev }}", path: OpenPluginSDK }
+      - uses: actions/checkout@v4
+        with: { repository: steinbergmedia/vst3sdk, ref: v3.8.1_build_84, path: vst3sdk, submodules: recursive }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tests
+        working-directory: OpenEQ/rust/openeq
+        run: cargo test --release --locked
+      - name: Build the plug-ins
+        shell: pwsh
+        working-directory: OpenEQ/rust/openeq
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\OpenPluginSDK\scripts\windows\build_plugin.ps1" `
+            -ManifestPath Cargo.toml -Name OpenEQ -Manufacturer OpenEQ -BundleId com.OpenEQ.OpenEQ -TtlBin lv2_ttl `
+            -Formats clap,lv2,vst3 -Editor -Vst3Sdk "$env:GITHUB_WORKSPACE\vst3sdk" `
+            -Out "$env:GITHUB_WORKSPACE\dist" -WorkDir "$env:GITHUB_WORKSPACE\build-plugins"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Fetch validators
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          mkdir validators
+          cd validators
+          gh release download "$PLUGINVAL" -R Tracktion/pluginval -p pluginval_Windows.zip
+          gh release download "$CLAPVAL" -R free-audio/clap-validator -p '*-windows.zip'
+          # The validators are checked against the fingerprints of the versions named above.
+          echo 'd935c3af0a45c3911ea2e900f4aa5d6709dac82bb485f0c4ce28648ab2cd0c10  clap-validator-0.4.1-127-g152b982-windows.zip' | sha256sum -c -
+          echo 'c08e61ce3b96db41636f8ec7e76f4c7e2c13ebdac7fa1b5a1f52b4f32ec715ab  pluginval_Windows.zip' | sha256sum -c -
+          for z in *.zip; do 7z x -y "$z" >/dev/null; done
+          for t in *.tar.gz; do if [ -e "$t" ]; then tar -xzf "$t"; fi; done
+          find . -name '*.exe'
+      - name: pluginval (VST3, strictness 10)
+        run: |
+          pv=$(find validators -name pluginval.exe -print -quit)
+          "$pv" --strictness-level 10 --validate-in-process --timeout-ms 600000 "$PWD/dist/OpenEQ.vst3"
+      - name: clap-validator
+        run: |
+          v=$(find validators -type f -name 'clap-validator.exe' | head -1)
+          "$v" validate --in-process dist/OpenEQ.clap
+      - name: Installer
+        run: |
+          choco install innosetup -y --no-progress >/dev/null
+          docs=dist
+          cp OpenEQ/LICENSE OpenEQ/rust/openeq/{BINARY_LICENSE.txt,THIRD_PARTY_LICENSES.md,README.md} "$docs/"
+          cp OpenPluginSDK/crates/goodlookindri/shell/fonts/OFL.txt "$docs/SourceSansPro-OFL.txt"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' OpenEQ/rust/openeq/Cargo.toml | head -1)
+          "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "-DVersion=$version" "-DStage=$(cygpath -w "$PWD/dist")" OpenEQ/rust/openeq/packaging/windows.iss
+          cd OpenEQ/rust/openeq/out && sha256sum *.exe > "$(ls *.exe).sha256" && cat *.sha256
+      - uses: actions/upload-artifact@v4
+        with: { name: rust-windows-x64, path: OpenEQ/rust/openeq/out/*, if-no-files-found: error }
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: OpenEQ }
+      # Cargo takes the SDK's crates at the revision in Cargo.toml; the shells come from a checkout of it.
+      - name: Read the OpenPluginSDK revision
+        id: sdk
+        run: |
+          rev="$(sed -n 's/^openplugin = .*rev = "\([0-9a-f]*\)".*/\1/p' OpenEQ/rust/openeq/Cargo.toml | head -n 1)"
+          [ -n "$rev" ]
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with: { repository: MistaMin/OpenPluginSDK, ref: "${{ steps.sdk.outputs.rev }}", path: OpenPluginSDK }
+      - uses: actions/checkout@v4
+        with: { repository: steinbergmedia/vst3sdk, ref: v3.8.1_build_84, path: vst3sdk, submodules: recursive }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb libxcb1-dev lv2-dev sordi libasound2-dev libfreetype-dev \
+            libfontconfig1-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev
+      - name: Tests
+        working-directory: OpenEQ/rust/openeq
+        run: cargo test --release --locked
+      - name: Build the plug-ins
+        working-directory: OpenEQ/rust/openeq
+        run: |
+          "$GITHUB_WORKSPACE/OpenPluginSDK/scripts/build_plugin_linux.sh" --manifest-path Cargo.toml --name OpenEQ \
+            --manufacturer OpenEQ --ttl-bin lv2_ttl --formats clap,lv2,vst3 --editor --strip \
+            --vst3-sdk "$GITHUB_WORKSPACE/vst3sdk" --out "$GITHUB_WORKSPACE/dist" --work-dir "$GITHUB_WORKSPACE/build-plugins"
+      - name: lv2_validate
+        run: |
+          cd dist/OpenEQ.lv2
+          lv2_validate manifest.ttl OpenEQ.ttl 2>&1 | tee "$RUNNER_TEMP/lv2.log"
+          grep -q '^Found 0 errors' "$RUNNER_TEMP/lv2.log"
+          if grep -Eq '^error|Skipping file (manifest|OpenEQ)\.ttl' "$RUNNER_TEMP/lv2.log"; then exit 1; fi
+      - name: Fetch validators
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          mkdir validators
+          cd validators
+          gh release download "$PLUGINVAL" -R Tracktion/pluginval -p pluginval_Linux.zip
+          gh release download "$CLAPVAL" -R free-audio/clap-validator -p '*-ubuntu-22.04.zip'
+          echo '49edadcfb407ea0dd946ce418300e853fbd2660fa4b0d00e4f19ff8eef24ad90  clap-validator-0.4.1-127-g152b982-ubuntu-22.04.zip' | sha256sum -c -
+          echo 'c01c49d8063965c4c2dea8324468336768f5c9139e0b1caebde14c2400b55352  pluginval_Linux.zip' | sha256sum -c -
+          for z in *.zip; do unzip -oq "$z"; done
+          for t in *.tar.gz; do [ -e "$t" ] && tar -xzf "$t"; done
+      - name: pluginval (VST3, strictness 10)
+        run: xvfb-run -a validators/pluginval --strictness-level 10 --validate-in-process --timeout-ms 600000 "$PWD/dist/OpenEQ.vst3"
+      - name: clap-validator
+        run: |
+          v=$(find validators -type f -name clap-validator | head -1); chmod +x "$v"
+          xvfb-run -a "$v" validate --in-process dist/OpenEQ.clap
+      - name: Package
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' OpenEQ/rust/openeq/Cargo.toml | head -1)
+          mkdir -p stage/usr/lib/{vst3,clap,lv2} stage/usr/share/doc/openeq out
+          cp -R dist/OpenEQ.vst3 stage/usr/lib/vst3/
+          cp dist/OpenEQ.clap stage/usr/lib/clap/
+          cp -R dist/OpenEQ.lv2 stage/usr/lib/lv2/
+          docs=stage/usr/share/doc/openeq
+          cp OpenEQ/LICENSE OpenEQ/rust/openeq/{BINARY_LICENSE.txt,THIRD_PARTY_LICENSES.md,README.md} "$docs/"
+          cp OpenPluginSDK/crates/goodlookindri/shell/fonts/OFL.txt "$docs/SourceSansPro-OFL.txt"
+          name="OpenEQ-$version-linux-x86_64.tar.gz"
+          tar -C stage --owner=0 --group=0 -czf "out/$name" usr
+          (cd out && sha256sum "$name" > "$name.sha256" && cat "$name.sha256")
+          ldd stage/usr/lib/clap/OpenEQ.clap
+          objdump -T stage/usr/lib/clap/OpenEQ.clap | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
+      - uses: actions/upload-artifact@v4
+        with: { name: rust-linux-x86_64, path: out/*, if-no-files-found: error }

@@ -1,0 +1,28 @@
+[package]
+name = "openeq"
+version = "1.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+# PR-1: cdylib for CLAP and LV2, staticlib for the native VST3, AU and AAX shells, rlib for tests and the bench.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+# OpenPluginSDK at one pinned revision. scripts/build.sh reads it from here and builds the format
+# shells from a checkout of the same one.
+[dependencies]
+openplugin = { git = "https://github.com/MistaMin/OpenPluginSDK", rev = "247999b364e2dac75458713f44e7f50ac17d7008" }
+goodlookindri-shell = { git = "https://github.com/MistaMin/OpenPluginSDK", rev = "247999b364e2dac75458713f44e7f50ac17d7008" }
+rustfft = "6.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+# The conformance kit and the bench harness; nothing of it ships in the plugin.
+openplugin = { git = "https://github.com/MistaMin/OpenPluginSDK", rev = "247999b364e2dac75458713f44e7f50ac17d7008", features = ["testing"] }
+
+# PF-6
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

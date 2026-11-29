@@ -13,4 +13,8 @@ research/
 /output
 
 # Separate local work; not part of this source tree.
-/rust/
+# Rust build outputs and local port scans.
+/rust/openeq/target/
+/rust/openeq/build/
+/rust/openeq/dist/
+/rust/port-scan/

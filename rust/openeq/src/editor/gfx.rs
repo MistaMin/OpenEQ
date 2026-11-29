@@ -1,0 +1,155 @@
+//! Drawing helpers over the GoodLookin DRI scene, in the JUCE editor's terms (rectangles, paths,
+//! justified text).
+
+use super::theme::{alpha, Palette};
+use goodlookindri_shell::text;
+use openplugin::dri::goodlookindri::color::Color as C;
+use openplugin::dri::goodlookindri::scene::{Point, Rect, Scene};
+
+pub type R = (f32, f32, f32, f32);
+
+pub fn rect(r: R) -> Rect {
+    Rect::new(r.0, r.1, r.2, r.3)
+}
+
+pub fn inside(r: R, x: f32, y: f32) -> bool {
+    x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
+}
+
+pub fn reduced(r: R, dx: f32, dy: f32) -> R {
+    (r.0 + dx, r.1 + dy, (r.2 - 2.0 * dx).max(0.0), (r.3 - 2.0 * dy).max(0.0))
+}
+
+pub fn expanded(r: R, d: f32) -> R {
+    reduced(r, -d, -d)
+}
+
+/// A rectangle cut from the left of `r`, which keeps the rest.
+pub fn take_left(r: &mut R, w: f32) -> R {
+    let w = w.min(r.2);
+    let out = (r.0, r.1, w, r.3);
+    r.0 += w;
+    r.2 -= w;
+    out
+}
+pub fn take_right(r: &mut R, w: f32) -> R {
+    let w = w.min(r.2);
+    r.2 -= w;
+    (r.0 + r.2, r.1, w, r.3)
+}
+pub fn take_top(r: &mut R, h: f32) -> R {
+    let h = h.min(r.3);
+    let out = (r.0, r.1, r.2, h);
+    r.1 += h;
+    r.3 -= h;
+    out
+}
+pub fn take_bottom(r: &mut R, h: f32) -> R {
+    let h = h.min(r.3);
+    r.3 -= h;
+    (r.0, r.1 + r.3, r.2, h)
+}
+pub fn centred(r: R, w: f32, h: f32) -> R {
+    (r.0 + (r.2 - w) * 0.5, r.1 + (r.3 - h) * 0.5, w, h)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Centre,
+    Right,
+}
+
+pub fn text_width(s: &str, size: f32) -> f32 {
+    text::width(s, size)
+}
+
+/// Text in a box, vertically centred, cut with an ellipsis when it does not fit.
+pub fn text(s: &mut Scene, r: R, label: &str, size: f32, colour: C, align: Align) {
+    if label.is_empty() {
+        return;
+    }
+    let shown = if text::width(label, size) > r.2 + 0.5 { text::ellipsize(label, size, r.2) } else { label.to_string() };
+    let w = text::width(&shown, size);
+    let y = r.1 + r.3 * 0.5;
+    match align {
+        Align::Left => s.text(Point::new(r.0, y), shown, colour, size, false),
+        Align::Centre => s.text(Point::new(r.0 + r.2 * 0.5, y), shown, colour, size, true),
+        Align::Right => s.text(Point::new(r.0 + r.2 - w, y), shown, colour, size, false),
+    }
+}
+
+pub fn fill(s: &mut Scene, r: R, colour: C) {
+    s.fill_rect(rect(r), colour, colour, true);
+}
+
+pub fn fill_round(s: &mut Scene, r: R, radius: f32, colour: C) {
+    s.fill_round(rect(r), radius, colour, colour, true);
+}
+
+pub fn gradient_round(s: &mut Scene, r: R, radius: f32, top: C, bottom: C) {
+    s.fill_round(rect(r), radius, top, bottom, true);
+}
+
+pub fn stroke_round(s: &mut Scene, r: R, radius: f32, colour: C, width: f32) {
+    s.stroke_round(rect(r), radius, colour, width);
+}
+
+pub fn line(s: &mut Scene, x0: f32, y0: f32, x1: f32, y1: f32, colour: C, width: f32) {
+    s.line(Point::new(x0, y0), Point::new(x1, y1), colour, width);
+}
+
+pub fn hline(s: &mut Scene, y: f32, x0: f32, x1: f32, colour: C) {
+    line(s, x0, y + 0.5, x1, y + 0.5, colour, 1.0);
+}
+
+pub fn vline(s: &mut Scene, x: f32, y0: f32, y1: f32, colour: C) {
+    line(s, x + 0.5, y0, x + 0.5, y1, colour, 1.0);
+}
+
+pub fn ellipse(s: &mut Scene, r: R, colour: C) {
+    s.fill_ellipse_solid(rect(r), colour);
+}
+
+pub fn stroke_ellipse(s: &mut Scene, r: R, colour: C, width: f32) {
+    s.stroke_ellipse(rect(r), colour, width);
+}
+
+pub fn circle_r(cx: f32, cy: f32, r: f32) -> R {
+    (cx - r, cy - r, 2.0 * r, 2.0 * r)
+}
+
+pub fn polyline(s: &mut Scene, pts: &[Point], colour: C, width: f32) {
+    if pts.len() >= 2 {
+        s.stroke_poly(pts.to_vec(), colour, width, false);
+    }
+}
+
+/// A path closed down to `base_y` and filled with a vertical gradient from `top` (at y = `y_top`)
+/// to `bottom`.
+pub fn fill_under(s: &mut Scene, pts: &[Point], base_y: f32, top: C, bottom: C) {
+    if pts.len() < 2 {
+        return;
+    }
+    let mut poly = Vec::with_capacity(pts.len() + 2);
+    poly.extend_from_slice(pts);
+    poly.push(Point::new(pts[pts.len() - 1].x, base_y));
+    poly.push(Point::new(pts[0].x, base_y));
+    s.fill_poly(poly, top, bottom);
+}
+
+/// A key on the top bar or the graph (juce::TextButton in the editor's colours).
+pub fn key(s: &mut Scene, r: R, label: &str, on: bool, back: C, back_on: C, ink: C, ink_on: C) {
+    let r = reduced(r, 0.5, 0.5);
+    gradient_round(s, r, 4.0, if on { back_on } else { super::theme::brighter(back, 0.05) }, if on { super::theme::darker(back_on, 0.1) } else { back });
+    stroke_round(s, r, 4.0, alpha(C(0xff000000), 0.45), 1.0);
+    text(s, r, label, 12.0, if on { ink_on } else { ink }, Align::Centre);
+}
+
+/// A machined panel (SectionPanel style): plate gradient, edge and hairline highlight.
+pub fn panel(s: &mut Scene, p: &Palette, r: R) {
+    gradient_round(s, r, 6.0, p.panel_top, p.panel_bottom);
+    stroke_round(s, r, 6.0, p.panel_edge, 1.0);
+    hline(s, r.1 + 1.0, r.0 + 4.0, r.0 + r.2 - 4.0, C(0x2effffff));
+}
+
