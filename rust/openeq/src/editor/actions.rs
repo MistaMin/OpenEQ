@@ -42,15 +42,33 @@ pub const B_THEME_LOAD: i32 = 24;
 pub const B_SETTINGS_CLOSE: i32 = 25;
 pub const B_SETTINGS_RESET: i32 = 26;
 pub const B_SETTINGS_RESTORE: i32 = 27;
+#[allow(dead_code)]
+pub const B_ENGINE: i32 = 28;
+#[allow(dead_code)]
+pub const B_IO: i32 = 29;
+#[allow(dead_code)]
+pub const B_BAND_ADD: i32 = 30;
+#[allow(dead_code)]
+pub const B_BAND_DEL: i32 = 31;
+#[allow(dead_code)]
+pub const B_BAND_STRIP_AREA: i32 = 32;
+#[allow(dead_code)]
+pub const B_POPOVER_BG: i32 = 33;
+#[allow(dead_code)]
+pub const B_INSPECTOR_BG: i32 = 34;
 pub const B_TAB0: i32 = 100;
 pub const B_DYN_VIEW0: i32 = 110;
 pub const B_SETTING_ROW0: i32 = 200;
 pub const B_FAVOURITE0: i32 = 400;
+#[allow(dead_code)]
+pub const B_BAND_PILL0: i32 = 500;
 // Toggles the editor handles itself.
 pub const A_DYN_D: i32 = 1;
 pub const A_LISTEN: i32 = 2;
 pub const A_SOLO_T: i32 = 3;
 pub const A_SOLO_S: i32 = 4;
+#[allow(dead_code)]
+pub const A_SPLIT_QUICK: i32 = 5;
 /// Cycle tag: a filter-type choice, which also runs ensure_cut_slope.
 pub const CYCLE_TYPE: i32 = 1;
 
@@ -778,11 +796,11 @@ impl OpenEqEditor {
                 self.own_host.request_resize(&range, (super::BASE_W * s) as u32, (super::BASE_H * s) as u32);
                 self.full = false;
             }
-            i if (B_TAB0..B_TAB0 + 4).contains(&i) => {
-                let t = [Tab::Eq, Tab::Dyn, Tab::Split, Tab::Spec][(i - B_TAB0) as usize];
+            i if (B_TAB0..B_TAB0 + 5).contains(&i) => {
+                let t = [Tab::Eq, Tab::Dyn, Tab::Split, Tab::Spec, Tab::List][(i - B_TAB0) as usize];
                 self.set_tab(t);
             }
-            i if (B_DYN_VIEW0..B_DYN_VIEW0 + 3).contains(&i) => self.dyn_view = [DynView::Level, DynView::Timing, DynView::Detector][(i - B_DYN_VIEW0) as usize],
+            i if (B_DYN_VIEW0..B_DYN_VIEW0 + 2).contains(&i) => self.dyn_view = [DynView::Main, DynView::Detector][(i - B_DYN_VIEW0) as usize],
             i if (B_FAVOURITE0..B_FAVOURITE0 + 64).contains(&i) => {
                 let t = i - B_FAVOURITE0;
                 let mut f = settings::favourite_types();
@@ -847,8 +865,7 @@ impl OpenEqEditor {
     // ---- band list ----
 
     fn list_body(&self) -> super::gfx::R {
-        let r = self.layout().inspector;
-        super::gfx::reduced((r.0, r.1 + panels::HEADER_H, r.2, r.3 - panels::HEADER_H), 4.0, 4.0)
+        panels::inspector_body(self.layout().inspector)
     }
 
     fn list_card_at(&self, x: f32, y: f32) -> Option<usize> {

@@ -311,6 +311,53 @@ impl<'a> Ui<'a> {
         }
         gfx::hline(s, r.1 + 27.0, r.0 + 10.0, r.0 + r.2 - 10.0, alpha(accent, 0.2));
     }
+
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub fn compact_knob(&mut self, s: &mut Scene, cell: R, param: usize, label: &str, kind: Kind, accent: C, enabled: bool, tip: &str) {
+        self.knob(s, cell, param, label, kind, accent, enabled, tip);
+    }
+
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub fn mini_value_pill(&mut self, s: &mut Scene, r: R, param: usize, label: &str, kind: Kind, accent: C, enabled: bool, tip: &str) {
+        let v = self.values.get(param).copied().unwrap_or(0.0);
+        gfx::fill_round(s, r, 4.0, self.p.surface);
+        gfx::stroke_round(s, r, 4.0, if self.hot(r) && enabled { accent } else { self.p.border_subtle }, 1.0);
+        gfx::text(s, (r.0, r.1 + 1.0, r.2, 10.0), label, 7.5, self.p.text_dim, Align::Centre);
+        gfx::text(s, (r.0, r.1 + 11.0, r.2, (r.3 - 12.0).max(10.0)), &format(kind, v), 9.0, if enabled { self.p.readout_text } else { self.p.readout_text_dim }, Align::Centre);
+        self.add(r, Hit::Knob { param, kind, label: label.to_string() }, enabled, tip);
+    }
+
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub fn tab_pill(&mut self, s: &mut Scene, r: R, label: &str, active: bool, dot: Option<C>, accent: C, id: i32, tip: &str) {
+        gfx::fill_round(s, r, 4.0, if active { alpha(accent, 0.25) } else { self.p.surface });
+        if active {
+            gfx::stroke_round(s, r, 4.0, alpha(accent, 0.7), 1.0);
+        }
+        if let Some(dc) = dot {
+            gfx::ellipse(s, (r.0 + 5.0, r.1 + r.3 * 0.5 - 2.5, 5.0, 5.0), dc);
+        }
+        gfx::text(s, r, label, 9.5, if active { self.p.text_bright } else { self.p.text_std }, Align::Centre);
+        self.add(r, Hit::Button(id), true, tip);
+    }
+
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub fn band_chip(&mut self, s: &mut Scene, r: R, num: usize, label: &str, band_col: C, active: bool, selected: bool, has_dyn: bool, has_split: bool, id: i32, tip: &str) {
+        let _ = (has_dyn, has_split);
+        gfx::fill_round(s, r, 4.0, if selected { alpha(band_col, 0.22) } else { self.p.surface });
+        gfx::stroke_round(s, r, 4.0, if selected { band_col } else { self.p.border_subtle }, if selected { 1.25 } else { 1.0 });
+        gfx::text(s, r, &format!("{num} {label}"), 8.5, if active { self.p.text_bright } else { self.p.text_dim }, Align::Centre);
+        self.add(r, Hit::Button(id), true, tip);
+    }
+
+    #[allow(dead_code)]
+    pub fn card(&mut self, s: &mut Scene, r: R, title: &str, accent: C, badge: &str) {
+        self.section(s, r, title, accent, badge);
+    }
+
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub fn inline_choice(&mut self, s: &mut Scene, r: R, param: usize, label: &str, grouped: bool, enabled: bool, tag: i32, tip: &str) {
+        self.cycle(s, r, param, label, true, grouped, enabled, tag, tip);
+    }
 }
 
 /// Peak and RMS meter with a hold line and the highest-peak readout (LevelMeter).

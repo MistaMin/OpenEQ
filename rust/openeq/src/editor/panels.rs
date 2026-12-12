@@ -13,7 +13,12 @@ use crate::settings;
 use openplugin::dri::goodlookindri::color::Color as C;
 use openplugin::dri::goodlookindri::scene::{Point, Scene};
 
-pub const HEADER_H: f32 = 28.0;
+pub const BAND_STRIP_H: f32 = 26.0;
+pub const HEADER_H: f32 = 30.0;
+
+pub fn inspector_body(r: R) -> R {
+    gfx::reduced((r.0, r.1 + BAND_STRIP_H + HEADER_H, r.2, (r.3 - BAND_STRIP_H - HEADER_H).max(0.0)), 6.0, 4.0)
+}
 
 fn accent_for(ed: &OpenEqEditor, b: usize) -> C {
     theme::accent_for_stereo_mode(ed.v(bp(b, bk::STEREO)) as i32)
@@ -195,7 +200,7 @@ fn paint_dyn(ed: &OpenEqEditor, s: &mut Scene, ui: &mut Ui, body: R) {
     let mut area = gfx::reduced(body, 4.0, 2.0);
     let mut nav = take_top(&mut area, 28.0);
     let custom = ed.v(bp(b, bk::DYN_SRC)) as i32 != 0 || !linked;
-    for (i, (v, label, w)) in [(DynView::Level, "Level", 80.0), (DynView::Timing, "Timing", 80.0), (DynView::Detector, if custom { "Detector *" } else { "Detector" }, 90.0)].iter().enumerate() {
+    for (i, (v, label, w)) in [(DynView::Main, "Main", 80.0), (DynView::Detector, if custom { "Detector *" } else { "Detector" }, 90.0)].iter().enumerate() {
         let r = gfx::reduced(take_left(&mut nav, *w), 1.0, 2.0);
         let on = ed.dyn_view == *v;
         gfx::fill_round(s, r, 4.0, if on { C(0x5035c6f0) } else { C(0x18ffffff) });
@@ -205,7 +210,7 @@ fn paint_dyn(ed: &OpenEqEditor, s: &mut Scene, ui: &mut Ui, body: R) {
     ui.toggle(s, take_right(&mut nav, 104.0), bp(b, bk::DYN_ON), "DYNAMICS", accent, band_on && supports, "Enable dynamic processing for the selected band.");
     take_top(&mut area, 6.0);
     let gap = 10.0;
-    if ed.dyn_view == DynView::Level {
+    if ed.dyn_view == DynView::Main {
         let cw = (area.2 - gap * 2.0) / 3.0;
         let thresh = take_left(&mut area, cw);
         take_left(&mut area, gap);
@@ -235,37 +240,22 @@ fn paint_dyn(ed: &OpenEqEditor, s: &mut Scene, ui: &mut Ui, body: R) {
         let left = take_left(&mut area, hw);
         take_left(&mut area, gap);
         let right = area;
-        if ed.dyn_view == DynView::Timing {
-            ui.section(s, left, "Envelope", accent, "");
-            ui.section(s, right, "Transient / Delay", accent, "");
-            ui.toggle(s, header_switch(left, 64.0), bp(b, bk::DYN_AUTO), "AUTO", accent, live, "Automatic timing and threshold: 8 ms attack, 140 ms release, threshold 8 dB above the broadband level.");
-            ui.toggle(s, header_switch(right, 76.0), g::LOOKAHEAD_ON, "GLOBAL", accent, live, "Global lookahead. The audio runs 20 ms late, and dynamic bands detect ahead by GLOBAL MS.");
-            knob_row(ui, s, left, 40.0, &[
-                (bp(b, bk::DYN_ATK), "ATTACK", Kind::TimeMs, accent, live, "Attack time"),
-                (bp(b, bk::DYN_REL), "RELEASE", Kind::TimeMs, accent, live, "Release time"),
-            ]);
-            knob_row(ui, s, right, 40.0, &[
-                (bp(b, bk::DYN_AHEAD), "BAND AHEAD", Kind::TimeMs, accent, live, "Lookahead up to 20 ms. Any amount uses a fixed 20 ms delay."),
-                (g::LOOKAHEAD_MS, "GLOBAL MS", Kind::TimeMs, accent, live, "Global lookahead time, 0 to 20 ms. Used while GLOBAL is on."),
-            ]);
-        } else {
-            ui.section(s, left, "Detector Filter", accent, "");
-            ui.section(s, right, "Relative EQ", accent, "");
-            ui.pill(s, header_switch(left, 64.0), "LISTEN", ed.listen, accent, live, Hit::Action(A_LISTEN), "Hear the detector band-pass. This is temporary and is not saved.");
-            ui.toggle(s, (left.0 + left.2 - 140.0, left.1 + 2.0, 64.0, 28.0), bp(b, bk::DYN_DET_LINK), "LINK", accent, live, "Detector follows this band's frequency and Q. Turn off to use the detect FREQ and Q.");
-            ui.toggle(s, header_switch(right, 64.0), bp(b, bk::DYN_REL_FREE), "FREE", accent, live, "Free relative: compare against a band-pass at the relative FREQ and Q instead of the whole signal.");
-            ui.cycle(s, (left.0 + 12.0, left.1 + 38.0, left.2 - 24.0, 26.0), bp(b, bk::DYN_SRC), "Source", true, false, live, 0, "Detect channel: Follow the band's stereo placement, a fixed channel, or the sidechain");
-            ui.cycle(s, (right.0 + 12.0, right.1 + 38.0, right.2 - 24.0, 26.0), bp(b, bk::DYN_REL_SRC), "Source", true, false, live, 0, "Relative channel: energy, a fixed channel, or the sidechain");
-            knob_row(ui, s, left, 70.0, &[
-                (bp(b, bk::DYN_DET_FREQ), "FREQ", Kind::Frequency, accent, live && !linked, "Detector frequency"),
-                (bp(b, bk::DYN_DET_Q), "Q", Kind::Q, accent, live && !linked, "Detector Q"),
-            ]);
-            knob_row(ui, s, right, 70.0, &[
-                (bp(b, bk::DYN_BLEND), "REL", Kind::Level, accent, live, "Relative detection. Zero compares against nothing; 100% uses only the level relative to the reference."),
-                (bp(b, bk::DYN_REL_FREQ), "FREQ", Kind::Frequency, accent, live && rel_free, "Relative frequency"),
-                (bp(b, bk::DYN_REL_Q), "Q", Kind::Q, accent, live && rel_free, "Relative Q"),
-            ]);
-        }
+        ui.section(s, left, "Detector Filter", accent, "");
+        ui.section(s, right, "Relative EQ", accent, "");
+        ui.pill(s, header_switch(left, 64.0), "LISTEN", ed.listen, accent, live, Hit::Action(A_LISTEN), "Hear the detector band-pass. This is temporary and is not saved.");
+        ui.toggle(s, (left.0 + left.2 - 140.0, left.1 + 2.0, 64.0, 28.0), bp(b, bk::DYN_DET_LINK), "LINK", accent, live, "Detector follows this band's frequency and Q. Turn off to use the detect FREQ and Q.");
+        ui.toggle(s, header_switch(right, 64.0), bp(b, bk::DYN_REL_FREE), "FREE", accent, live, "Free relative: compare against a band-pass at the relative FREQ and Q instead of the whole signal.");
+        ui.cycle(s, (left.0 + 12.0, left.1 + 38.0, left.2 - 24.0, 26.0), bp(b, bk::DYN_SRC), "Source", true, false, live, 0, "Detect channel: Follow the band's stereo placement, a fixed channel, or the sidechain");
+        ui.cycle(s, (right.0 + 12.0, right.1 + 38.0, right.2 - 24.0, 26.0), bp(b, bk::DYN_REL_SRC), "Source", true, false, live, 0, "Relative channel: energy, a fixed channel, or the sidechain");
+        knob_row(ui, s, left, 70.0, &[
+            (bp(b, bk::DYN_DET_FREQ), "FREQ", Kind::Frequency, accent, live && !linked, "Detector frequency"),
+            (bp(b, bk::DYN_DET_Q), "Q", Kind::Q, accent, live && !linked, "Detector Q"),
+        ]);
+        knob_row(ui, s, right, 70.0, &[
+            (bp(b, bk::DYN_BLEND), "REL", Kind::Level, accent, live, "Relative detection. Zero compares against nothing; 100% uses only the level relative to the reference."),
+            (bp(b, bk::DYN_REL_FREQ), "FREQ", Kind::Frequency, accent, live && rel_free, "Relative frequency"),
+            (bp(b, bk::DYN_REL_Q), "Q", Kind::Q, accent, live && rel_free, "Relative Q"),
+        ]);
     }
 }
 
