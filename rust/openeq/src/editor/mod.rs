@@ -71,8 +71,7 @@ pub enum Tab {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DynView {
-    Level,
-    Timing,
+    Main,
     Detector,
 }
 
@@ -124,6 +123,11 @@ pub struct OpenEqEditor {
     inspector_open: bool,
     inspector_moved: Option<(f32, f32)>,
     inspector_drag: Option<(f32, f32, f32, f32, bool)>,
+    pub(super) engine_open: bool,
+    pub(super) io_open: bool,
+    pub(super) band_strip_scroll: f32,
+    /// Wheel travel over the analyzer view key not yet turned into a step.
+    source_wheel: f32,
     keys_visible: bool,
     settings_open: bool,
     settings_scroll: f32,
@@ -179,11 +183,15 @@ impl OpenEqEditor {
             keys_drag: false,
             menu: None,
             tab: Tab::Eq,
-            dyn_view: DynView::Level,
+            dyn_view: DynView::Main,
             inspector_open: true,
             inspector_moved: None,
             inspector_drag: None,
-            keys_visible: true,
+            engine_open: false,
+            io_open: false,
+            band_strip_scroll: 0.0,
+            source_wheel: 0.0,
+            keys_visible: false,
             settings_open: false,
             settings_scroll: 0.0,
             listen: false,
@@ -213,6 +221,69 @@ impl OpenEqEditor {
 
     fn sh(&self) -> Option<&Arc<Shared>> {
         self.ctl.as_ref()
+    }
+
+    pub fn current_tab(&self) -> Tab {
+        self.tab
+    }
+
+    pub fn current_dyn_view(&self) -> DynView {
+        self.dyn_view
+    }
+
+    pub fn is_inspector_open(&self) -> bool {
+        self.inspector_open
+    }
+
+    pub fn is_engine_open(&self) -> bool {
+        self.engine_open
+    }
+
+    pub fn is_io_open(&self) -> bool {
+        self.io_open
+    }
+
+    pub fn is_keys_visible(&self) -> bool {
+        self.keys_visible
+    }
+
+    pub fn is_settings_open(&self) -> bool {
+        self.settings_open
+    }
+
+    pub fn selected_band(&self) -> usize {
+        self.graph.selected
+    }
+
+    pub fn button_center(&self, id: i32) -> Option<(f32, f32)> {
+        let s = self.gui_scale;
+        self.regions
+            .iter()
+            .rev()
+            .find(|r| r.hit == Hit::Button(id))
+            .map(|r| ((r.rect.0 + r.rect.2 * 0.5) * s, (r.rect.1 + r.rect.3 * 0.5) * s))
+    }
+
+    pub fn regions_bounds(&self) -> Vec<(f32, f32, f32, f32)> {
+        self.regions.iter().map(|r| r.rect).collect()
+    }
+
+    pub fn graph_bounds(&self) -> (f32, f32, f32, f32) {
+        self.layout().graph_bounds
+    }
+
+    pub fn plot_bounds(&self) -> (f32, f32, f32, f32) {
+        self.layout().plot
+    }
+
+    pub fn inspector_bounds(&self) -> (f32, f32, f32, f32) {
+        self.layout().inspector
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn layout_rects(&self) -> (R, R, R, R) {
+        let l = self.layout();
+        (l.graph_bounds, l.plot, l.inspector, (0.0, 0.0, self.width, self.height))
     }
 
     fn editing_other(&self) -> bool {

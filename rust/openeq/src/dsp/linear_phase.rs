@@ -132,6 +132,9 @@ struct Shared {
     audio_reading: AtomicI32,
     completed: AtomicU64,
     published_target: AtomicI32,
+    /// Test hook (examples/golden.rs): while set, the worker leaves requests for later.
+    hold: AtomicBool,
+    handled: AtomicU64,
 }
 
 // SAFETY: a kernel slot is written only by the worker (or by prepare while no audio runs and the
@@ -146,9 +149,14 @@ pub struct LinearPhaseEngine {
     worker: Option<JoinHandle<()>>,
     audio_fft: Vec<Fft>,
     audio_buf: Vec<Cf>,
+    audio_time: Vec<Cf>,
+    /// Each channel's chunk zero-padded to the transform length; only `[..padded_len]` is ever non-zero.
+    padded: [Vec<Cf>; 2],
+    padded_len: [usize; 2],
+    /// The forward transforms of `padded`, shared by every path that reads the channel.
+    spectra: [Vec<Cf>; 2],
     overlap: [Vec<f32>; PATH_COUNT],
     overlap_retire: [Vec<f32>; PATH_COUNT],
-    channel_copy: [Vec<f32>; 2],
     channel_accum: [Vec<f32>; 2],
     channel_fade: [Vec<f32>; 2],
     fade_kernel: Kernel,
@@ -188,6 +196,8 @@ impl LinearPhaseEngine {
             audio_reading: AtomicI32::new(-1),
             completed: AtomicU64::new(0),
             published_target: AtomicI32::new(0),
+            hold: AtomicBool::new(false),
+            handled: AtomicU64::new(0),
         });
         let s = shared.clone();
         let worker = std::thread::Builder::new().name("OpenEQ IR Builder".into()).spawn(move || run(s)).ok();
@@ -196,9 +206,12 @@ impl LinearPhaseEngine {
             worker,
             audio_fft: Vec::new(),
             audio_buf: Vec::new(),
+            audio_time: Vec::new(),
+            padded: Default::default(),
+            padded_len: [0; 2],
+            spectra: Default::default(),
             overlap: Default::default(),
             overlap_retire: Default::default(),
-            channel_copy: Default::default(),
             channel_accum: Default::default(),
             channel_fade: Default::default(),
             fade_kernel: Kernel::new_empty(),
@@ -234,10 +247,15 @@ impl LinearPhaseEngine {
         if self.audio_fft.is_empty() {
             self.audio_fft = (0..QUALITY_COUNT as u32).map(|q| Fft::new(12 + q)).collect();
             self.audio_buf = vec![Cf::default(); MAX_FFT];
+            self.audio_time = vec![Cf::default(); MAX_FFT];
+            for b in self.padded.iter_mut().chain(self.spectra.iter_mut()) {
+                *b = vec![Cf::default(); MAX_FFT];
+            }
+            self.padded_len = [0; 2];
             for b in self.overlap.iter_mut().chain(self.overlap_retire.iter_mut()) {
                 *b = vec![0.0; MAX_KERNEL];
             }
-            for b in self.channel_copy.iter_mut().chain(self.channel_accum.iter_mut()).chain(self.channel_fade.iter_mut()) {
+            for b in self.channel_accum.iter_mut().chain(self.channel_fade.iter_mut()) {
                 *b = vec![0.0; 4096];
             }
             self.fade_kernel = Kernel::new();
@@ -291,6 +309,18 @@ impl LinearPhaseEngine {
 
     pub fn completed_designs(&self) -> u64 {
         self.shared.completed.load(Ordering::Acquire)
+    }
+
+    /// Test hook: hold the worker, so a kernel lands only between the blocks of a deterministic run.
+    #[doc(hidden)]
+    pub fn hold_designs(&self, hold: bool) {
+        self.shared.hold.store(hold, Ordering::Release);
+    }
+
+    /// Test hook: every submitted request has been designed.
+    #[doc(hidden)]
+    pub fn designs_settled(&self) -> bool {
+        self.shared.handled.load(Ordering::Acquire) == self.shared.request_seq.load(Ordering::Acquire)
     }
 
     /// Audio thread. Never waits, never allocates.
@@ -370,14 +400,23 @@ impl LinearPhaseEngine {
             }
             self.shared.audio_reading.store(slot as i32, Ordering::Release);
             let used = if right.is_some() { 2 } else { 1 };
-            self.channel_copy[0][..count].copy_from_slice(&left[offset..offset + count]);
+            let [pad_l, pad_r] = &mut self.padded;
+            let [len_l, len_r] = &mut self.padded_len;
+            pad_chunk(pad_l, len_l, &left[offset..offset + count]);
             if let Some(r) = right.as_deref() {
-                self.channel_copy[1][..count].copy_from_slice(&r[offset..offset + count]);
+                pad_chunk(pad_r, len_r, &r[offset..offset + count]);
             }
-            render_into(&mut self.audio_fft, &mut self.audio_buf, incoming, &self.channel_copy, &mut self.overlap, &mut self.channel_accum, count, used);
+            let q = quality_index_for_order(incoming.order);
+            transform_inputs(&mut self.audio_fft[q], &self.padded, &mut self.spectra, used);
+            render_into(&mut self.audio_fft[q], &self.spectra, &mut self.audio_buf, &mut self.audio_time, incoming, &mut self.overlap, &mut self.channel_accum, count, used);
             let handoff = self.fade_kernel.valid && (self.engage_left > 0 || self.fade_left > 0);
             if handoff {
-                render_into(&mut self.audio_fft, &mut self.audio_buf, &self.fade_kernel, &self.channel_copy, &mut self.overlap_retire, &mut self.channel_fade, count, used);
+                // The outgoing kernel has the same length, so it hears the same input spectra.
+                let fq = quality_index_for_order(self.fade_kernel.order);
+                if fq != q {
+                    transform_inputs(&mut self.audio_fft[fq], &self.padded, &mut self.spectra, used);
+                }
+                render_into(&mut self.audio_fft[fq], &self.spectra, &mut self.audio_buf, &mut self.audio_time, &self.fade_kernel, &mut self.overlap_retire, &mut self.channel_fade, count, used);
             }
             for i in 0..count {
                 let (mut newer, mut older) = (1.0f32, 0.0f32);
@@ -413,47 +452,66 @@ impl Kernel {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_into(ffts: &mut [Fft], buf: &mut [Cf], source: &Kernel, input: &[Vec<f32>; 2], overlap: &mut [Vec<f32>; PATH_COUNT], dest: &mut [Vec<f32>; 2], count: usize, used: usize) {
-    let q = quality_index_for_order(source.order);
-    let fft = &mut ffts[q];
-    let kl = source.kernel_length;
-    let spec = &source.spectrum;
-    let [o0, o1, o2, o3] = overlap;
-    let [d0, d1] = dest;
-    if source.mono || used < 2 {
-        convolve_path(&input[0], d0, count, false, &spec[..], o0, kl, fft, buf);
-        if used > 1 {
-            convolve_path(&input[1], d1, count, false, &spec[..], o1, kl, fft, buf);
-        }
-    } else {
-        convolve_path(&input[0], d0, count, false, &spec[0..], o0, kl, fft, buf);
-        convolve_path(&input[1], d0, count, true, &spec[MAX_FFT..], o1, kl, fft, buf);
-        convolve_path(&input[0], d1, count, false, &spec[2 * MAX_FFT..], o2, kl, fft, buf);
-        convolve_path(&input[1], d1, count, true, &spec[3 * MAX_FFT..], o3, kl, fft, buf);
+/// Writes `src` as the real part of `pad`'s head; clears what the previous chunk left past it.
+fn pad_chunk(pad: &mut [Cf], len: &mut usize, src: &[f32]) {
+    for (p, &x) in pad.iter_mut().zip(src) {
+        *p = Cf::new(x, 0.0);
+    }
+    if *len > src.len() {
+        pad[src.len()..*len].fill(Cf::default());
+    }
+    *len = src.len();
+}
+
+fn transform_inputs(fft: &mut Fft, padded: &[Vec<Cf>; 2], spectra: &mut [Vec<Cf>; 2], used: usize) {
+    for (pad, spectrum) in padded.iter().zip(spectra.iter_mut()).take(used) {
+        fft.forward_into(pad, spectrum);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn convolve_path(input: &[f32], output: &mut [f32], n: usize, accumulate: bool, spectrum: &[Cf], overlap: &mut [f32], kl: usize, fft: &mut Fft, buf: &mut [Cf]) {
+fn render_into(fft: &mut Fft, spectra: &[Vec<Cf>; 2], product: &mut [Cf], time: &mut [Cf], source: &Kernel, overlap: &mut [Vec<f32>; PATH_COUNT], dest: &mut [Vec<f32>; 2], count: usize, used: usize) {
+    let kl = source.kernel_length;
+    let spec = &source.spectrum;
+    let [o0, o1, o2, o3] = overlap;
+    let [d0, d1] = dest;
+    let [x0, x1] = spectra;
+    if source.mono || used < 2 {
+        convolve_path(x0, d0, count, false, &spec[..], o0, kl, fft, product, time);
+        if used > 1 {
+            convolve_path(x1, d1, count, false, &spec[..], o1, kl, fft, product, time);
+        }
+    } else {
+        convolve_path(x0, d0, count, false, &spec[0..], o0, kl, fft, product, time);
+        convolve_path(x1, d0, count, true, &spec[MAX_FFT..], o1, kl, fft, product, time);
+        convolve_path(x0, d1, count, false, &spec[2 * MAX_FFT..], o2, kl, fft, product, time);
+        convolve_path(x1, d1, count, true, &spec[3 * MAX_FFT..], o3, kl, fft, product, time);
+    }
+}
+
+/// Overlap-add of one path: `input` is the forward transform of the zero-padded chunk.
+#[allow(clippy::too_many_arguments)]
+fn convolve_path(input: &[Cf], output: &mut [f32], n: usize, accumulate: bool, spectrum: &[Cf], overlap: &mut [f32], kl: usize, fft: &mut Fft, product: &mut [Cf], time: &mut [Cf]) {
     let fl = kl * 2;
-    for (i, v) in buf[..fl].iter_mut().enumerate() {
-        *v = Cf::new(if i < n { input[i] } else { 0.0 }, 0.0);
+    for ((p, &x), &h) in product[..fl].iter_mut().zip(&input[..fl]).zip(&spectrum[..fl]) {
+        let mut v = x;
+        v *= h;
+        *p = v;
     }
-    fft.forward(buf);
-    for i in 0..fl {
-        buf[i] *= spectrum[i];
-    }
-    fft.inverse(buf);
+    fft.inverse_unscaled_into(product, time);
+    // Only the first n + kl - 1 outputs are read, so only their real parts are scaled.
+    let scale = fft.inverse_scale();
     for i in 0..n {
-        let s = buf[i].re + overlap[i];
+        let s = time[i].re * scale + overlap[i];
         output[i] = if accumulate { output[i] + s } else { s };
     }
     let tail = kl - 1;
-    for i in 0..tail {
-        let older = if i + n < tail { overlap[i + n] } else { 0.0 };
-        let newer = if i + n < fl { buf[i + n].re } else { 0.0 };
-        overlap[i] = older + newer;
+    let kept = tail.saturating_sub(n);
+    for i in 0..kept {
+        overlap[i] = overlap[i + n] + time[i + n].re * scale;
+    }
+    for i in kept..tail {
+        overlap[i] = 0.0 + time[i + n].re * scale;
     }
 }
 
@@ -462,7 +520,7 @@ fn run(shared: Arc<Shared>) {
     while !shared.exit.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(2));
         let seq = shared.request_seq.load(Ordering::Acquire);
-        if seq == handled || !shared.prepared.load(Ordering::Acquire) {
+        if seq == handled || !shared.prepared.load(Ordering::Acquire) || shared.hold.load(Ordering::Acquire) {
             continue;
         }
         let request = shared.request.read();
@@ -488,6 +546,7 @@ fn run(shared: Arc<Shared>) {
         shared.published_slot.store(slot as i32, Ordering::Release);
         shared.completed.fetch_add(1, Ordering::Release);
         handled = seq;
+        shared.handled.store(seq, Ordering::Release);
     }
 }
 

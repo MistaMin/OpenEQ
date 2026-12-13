@@ -1,8 +1,8 @@
 //! The audio path (port of Source/PluginProcessor.cpp, processing half). Everything is sized in
 //! `prepare`; `process` does not allocate, lock or block.
 
-use crate::dsp::dynamics::{gain_to_db, DynamicsEngine, Mix, Settings as DynSettings};
-use crate::dsp::eq_band::EqBand;
+use crate::dsp::dynamics::{gain_to_db, DynamicsEngine, Inputs, Mix, Settings as DynSettings};
+use crate::dsp::eq_band::{ChainIo, EqBand, Link};
 use crate::dsp::linear_phase::{CurveRequest, LinearPhaseEngine, Target, kernel_length_for_order};
 use crate::dsp::resonance::{Focus, ResonanceEngine, Settings as ResSettings, MAX_FOCUS};
 use crate::dsp::response_model::{self as rm, DesignedBand, FilterType, GraphSnapshot, StereoMode, GRAPH_BAND_COUNT};
@@ -11,7 +11,7 @@ use crate::dsp::split::{Settings as SplitSettings, SplitSeparator};
 use crate::dsp::saturator::Saturator;
 use crate::params::{band as bk, bp, g, NUM_BANDS};
 use crate::shared::Shared;
-use openplugin::dsp::MinPhaseHalfband;
+use crate::dsp::halfband::Halfband;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -179,12 +179,91 @@ fn zero_non_finite(s: &mut [f32]) -> bool {
     for v in s.iter_mut() {
         let fin = v.is_finite();
         found |= !fin;
-        if !fin {
-            *v = 0.0;
-        }
+        // A select, not a branch: the loop vectorizes.
+        *v = if fin { *v } else { 0.0 };
     }
     found
 }
+
+/// The output meters over one block of `l` and `r` (each in sample order, both in one pass): the
+/// peak hold `state = max(|s|, state * release)` per sample, the block peak and the sum of squares.
+fn output_meter_pass(l: &[f32], r: &[f32], state: [f32; 2], release: f32) -> ([f32; 2], [f32; 2], [f64; 2]) {
+    meter_pass::<false>(l, r, (l, r), state, release).0
+}
+
+/// `output_meter_pass`, and with `INPUT` the input meters of `input` (as long as `l`) as
+/// `update_input_meters` takes them, each block peak and in-order sum of squares, in the same
+/// loop: their chains of additions then run beside the output's instead of after them.
+#[allow(clippy::type_complexity)]
+fn meter_pass<const INPUT: bool>(l: &[f32], r: &[f32], input: (&[f32], &[f32]), mut state: [f32; 2], release: f32) -> (([f32; 2], [f32; 2], [f64; 2]), ([f32; 2], [f64; 2])) {
+    debug_assert!(input.0.len() == l.len() && input.1.len() == l.len());
+    let (mut block_peak, mut sum) = ([0.0f32; 2], [0.0f64; 2]);
+    let (mut in_peak, mut in_sum) = ([0.0f32; 2], [0.0f64; 2]);
+    let mut meter_input = |a: f32, b: f32| {
+        if INPUT {
+            in_peak = [in_peak[0].max(a.abs()), in_peak[1].max(b.abs())];
+            in_sum[0] += a as f64 * a as f64;
+            in_sum[1] += b as f64 * b as f64;
+        }
+    };
+    // Rounding is monotone, so the multiply distributes over max: eight samples fold into
+    // max(their own hold from zero, state multiplied by release eight times), which takes the max
+    // out of the state's dependency chain and leaves every rounding as it was.
+    let ((lc, lt), (rc, rt)) = (l.as_chunks::<8>(), r.as_chunks::<8>());
+    let ((xc, xt), (yc, yt)) = (input.0.as_chunks::<8>(), input.1.as_chunks::<8>());
+    for (((a, b), x), y) in lc.iter().zip(rc).zip(xc).zip(yc) {
+        let mut hold = [0.0f32; 2];
+        for k in 0..8 {
+            let m = [a[k].abs(), b[k].abs()];
+            block_peak = [block_peak[0].max(m[0]), block_peak[1].max(m[1])];
+            hold = [m[0].max(hold[0] * release), m[1].max(hold[1] * release)];
+            sum[0] += a[k] as f64 * a[k] as f64;
+            sum[1] += b[k] as f64 * b[k] as f64;
+            meter_input(x[k], y[k]);
+        }
+        for c in 0..2 {
+            let mut decayed = state[c];
+            for _ in 0..8 {
+                decayed *= release;
+            }
+            state[c] = hold[c].max(decayed);
+        }
+    }
+    for (((&a, &b), &x), &y) in lt.iter().zip(rt).zip(xt).zip(yt) {
+        let m = [a.abs(), b.abs()];
+        block_peak = [block_peak[0].max(m[0]), block_peak[1].max(m[1])];
+        state = [m[0].max(state[0] * release), m[1].max(state[1] * release)];
+        sum[0] += a as f64 * a as f64;
+        sum[1] += b as f64 * b as f64;
+        meter_input(x, y);
+    }
+    ((state, block_peak, sum), (in_peak, in_sum))
+}
+
+/// `db_to_gain` of the last level asked for: a settled gain costs no `pow` per block.
+#[derive(Clone, Copy)]
+struct GainCache {
+    db_bits: u32,
+    gain: f32,
+}
+
+impl Default for GainCache {
+    fn default() -> Self {
+        Self { db_bits: 0.0f32.to_bits(), gain: rm::db_to_gain(0.0) as f32 }
+    }
+}
+
+impl GainCache {
+    fn gain(&mut self, db: f32) -> f32 {
+        if db.to_bits() != self.db_bits {
+            *self = Self { db_bits: db.to_bits(), gain: rm::db_to_gain(db) as f32 };
+        }
+        self.gain
+    }
+}
+
+/// The audible bands' (type, frequency, gain, q, slope) bits in order, their count, the rate's bits.
+type AutoGainKey = ([(FilterType, u32, u32, u32, i32); NUM_BANDS], usize, u64);
 
 #[derive(Clone, Copy, Default)]
 struct BandSmoother {
@@ -286,10 +365,9 @@ pub struct Engine {
     held_spectral_amount: f32,
     split_separator: SplitSeparator,
 
-    mid: Vec<f32>,
-    side: Vec<f32>,
-    band_dry: Stereo,
     dry_input: Stereo,
+    /// A one-chunk block's input as its meters read it, metered with the output (see `process`).
+    input_copy: Stereo,
     detector_scratch: Stereo,
     audition_capture: Stereo,
     split_trans: Stereo,
@@ -300,14 +378,16 @@ pub struct Engine {
     saturator: Saturator,
     spectral: ResonanceEngine,
     auto_gain_designs: Vec<DesignedBand>,
+    /// Auto gain's compensation, with the audible bands' design inputs and the rate it is from.
+    auto_gain: Option<(AutoGainKey, f32)>,
     audition_band: Box<EqBand>,
     detector_monitor: Box<EqBand>,
     reported_latency: usize,
     pub reported_latency_base: usize,
 
-    oversampler_up: [Option<MinPhaseHalfband>; 2],
-    oversampler_down: [Option<MinPhaseHalfband>; 2],
-    sidechain_up: [Option<MinPhaseHalfband>; 2],
+    oversampler_up: [Option<Halfband>; 2],
+    oversampler_down: [Option<Halfband>; 2],
+    sidechain_up: [Option<Halfband>; 2],
     oversampler_latency: usize,
     over_main: Stereo,
     over_side: Stereo,
@@ -328,7 +408,29 @@ pub struct Engine {
     curve_submit_pending: bool,
     was_fully_bypassed: bool,
     graph_scratch: Box<GraphSnapshot>,
-    params: [BandState; NUM_BANDS],
+    /// Something the graph shows changed since `graph_scratch` was built.
+    graph_dirty: bool,
+    /// Bands whose design (or tail band's) changed since; their entries are rebuilt alone.
+    graph_band_dirty: [bool; NUM_BANDS],
+    /// `graph_generation` right after this engine's last publish.
+    graph_seen: u64,
+    /// The band state read from the values of serial `params_serial` (taken out while a block runs),
+    /// and what derives from it alone: `solo`, `any_dynamic`.
+    params: Option<Box<[BandState; NUM_BANDS]>>,
+    values_serial: u64,
+    params_serial: Option<u64>,
+    /// This block read new values.
+    fresh: bool,
+    solo: bool,
+    any_dynamic: bool,
+    /// The bands hold `apply_band_targets(params, None, true)` for the current `params`.
+    targets_applied: bool,
+    /// No band smoother moved since the last segment found them all settled.
+    bands_settled: bool,
+    input_gain: GainCache,
+    output_gain: GainCache,
+    /// The output peak meter's per-sample decay at the current rate.
+    meter_release: f32,
 }
 
 impl Engine {
@@ -366,10 +468,8 @@ impl Engine {
             held_drive: 0.0,
             held_spectral_amount: 0.0,
             split_separator: SplitSeparator::default(),
-            mid: Vec::new(),
-            side: Vec::new(),
-            band_dry: Stereo::default(),
             dry_input: Stereo::default(),
+            input_copy: Stereo::default(),
             detector_scratch: Stereo::default(),
             audition_capture: Stereo::default(),
             split_trans: Stereo::default(),
@@ -379,6 +479,7 @@ impl Engine {
             saturator: Saturator::default(),
             spectral,
             auto_gain_designs: vec![DesignedBand::default(); NUM_BANDS],
+            auto_gain: None,
             audition_band: Box::default(),
             detector_monitor: Box::default(),
             reported_latency: 0,
@@ -403,7 +504,20 @@ impl Engine {
             curve_submit_pending: true,
             was_fully_bypassed: false,
             graph_scratch: Box::default(),
-            params: [BandState::default(); NUM_BANDS],
+            graph_dirty: true,
+            graph_band_dirty: [false; NUM_BANDS],
+            graph_seen: 0,
+            params: Some(Box::new([BandState::default(); NUM_BANDS])),
+            values_serial: 0,
+            params_serial: None,
+            fresh: true,
+            solo: false,
+            any_dynamic: false,
+            targets_applied: false,
+            bands_settled: false,
+            input_gain: GainCache::default(),
+            output_gain: GainCache::default(),
+            meter_release: 0.0,
         }
     }
 
@@ -413,17 +527,16 @@ impl Engine {
         self.oversampling = oversample;
         let sr = host_rate * if oversample { 2.0 } else { 1.0 };
         self.current_sample_rate = sr;
+        self.meter_release = 0.1f64.powf(1.0 / (0.35 * sr.max(1.0))) as f32;
         self.prepared = false;
         let n = MAX_CHUNK * 2;
-        self.mid = vec![0.0; n];
-        self.side = vec![0.0; n];
         self.mono_scratch = vec![0.0; n];
-        for s in [&mut self.band_dry, &mut self.dry_input, &mut self.detector_scratch, &mut self.audition_capture, &mut self.split_trans, &mut self.split_tonal] {
+        for s in [&mut self.dry_input, &mut self.input_copy, &mut self.detector_scratch, &mut self.audition_capture, &mut self.split_trans, &mut self.split_tonal] {
             *s = Stereo::new(n);
         }
         self.over_main = Stereo::new(2 * MAX_CHUNK);
         self.over_side = Stereo::new(2 * MAX_CHUNK);
-        let design = || MinPhaseHalfband::design(host_rate.max(1.0), 0.45 * host_rate.max(1.0), 80.0).ok();
+        let design = || Halfband::design(host_rate.max(1.0), 0.45 * host_rate.max(1.0), 80.0);
         self.oversampler_up = [design(), design()];
         self.oversampler_down = [design(), design()];
         self.sidechain_up = [design(), design()];
@@ -463,6 +576,8 @@ impl Engine {
         self.last_curve_request = None;
         self.curve_submit_pending = true;
         self.submit_linear_phase_request(&params, solo, values);
+        self.params_serial = None;
+        self.graph_dirty = true;
         self.publish_applied_graph(&params, solo);
         self.shared.base_sample_rate.store(host_rate as f32);
         self.shared.oversampling.store(oversample, Ordering::Relaxed);
@@ -620,14 +735,15 @@ impl Engine {
     fn design_band_pair(&mut self, i: usize, b: &BandState, frequency: f32, gain_db: f32, q: f32, trans_db: f32, tail_db: f32) -> bool {
         let changed = self.bands[i].apply_if_changed(b.ty, frequency, gain_db + trans_db, q, b.slope_db);
         if self.any_split_bands || self.split_engaged {
-            let tail = &mut self.split_tail_bands[i];
+            let (main, tail) = (&self.bands[i], &mut self.split_tail_bands[i]);
             tail.set_pan(b.pan);
             if tail.stereo_mode() != b.stereo_mode {
                 tail.set_stereo_mode(b.stereo_mode);
                 tail.reset_state();
             }
-            tail.apply_if_changed(b.ty, frequency, gain_db + tail_db, q, b.slope_db);
+            self.graph_band_dirty[i] |= tail.apply_like(main, b.ty, frequency, gain_db + tail_db, q, b.slope_db);
         }
+        self.graph_band_dirty[i] |= changed;
         changed
     }
 
@@ -660,6 +776,8 @@ impl Engine {
         }
         self.tail_was_dry = [true; NUM_BANDS];
         self.split_engaged = false;
+        // Whether the tail bands get designed follows split_engaged.
+        self.targets_applied = false;
         self.split_delay_samples = 0;
         self.shared.split_transient_meter.store(0.0);
         self.shared.split_tonal_meter.store(0.0);
@@ -740,16 +858,18 @@ impl Engine {
         }
         self.delay_l[self.delay_write] = l;
         self.delay_r[self.delay_write] = r;
-        self.delay_write = (self.delay_write + 1) % self.delay_l.len();
+        // The wrap of `% len` without a division per sample: the write index stays below len.
+        self.delay_write = if self.delay_write + 1 == self.delay_l.len() { 0 } else { self.delay_write + 1 };
     }
 
+    /// `write` is `delay_write`, below `line.len()`, so the index before the wrap is at least -len.
     fn read_line(line: &[f32], write: usize, delay: usize) -> f32 {
         if line.is_empty() {
             return 0.0;
         }
         let len = line.len() as i64;
         let age = (delay as i64).clamp(0, len - 1);
-        let mut idx = (write as i64 - 1 - age) % len;
+        let mut idx = write as i64 - 1 - age;
         if idx < 0 {
             idx += len;
         }
@@ -758,10 +878,6 @@ impl Engine {
 
     fn read_delay(&self, ch: usize, d: usize) -> f32 {
         Self::read_line(if ch == 0 { &self.delay_l } else { &self.delay_r }, self.delay_write, d)
-    }
-
-    fn read_side_delay(&self, ch: usize, d: usize) -> f32 {
-        Self::read_line(if ch == 0 { &self.side_delay_l } else { &self.side_delay_r }, self.delay_write, d)
     }
 
     fn write_side_delay_slot(&mut self, l: f32, r: f32) {
@@ -774,20 +890,31 @@ impl Engine {
     }
 
     /// processBlock: the host block, main channels in `io` (1 or 2), sidechain optional.
-    pub fn process(&mut self, values: &[f32], io: &mut [&mut [f32]], sidechain: Option<&[&[f32]]>, frames: usize) {
+    /// `values_serial` changes whenever `values` did.
+    pub fn process(&mut self, values: &[f32], values_serial: u64, io: &mut [&mut [f32]], sidechain: Option<&[&[f32]]>, frames: usize) {
         if !self.prepared || frames == 0 || io.is_empty() {
             return;
         }
+        self.values_serial = values_serial;
         let frames = io.iter().map(|c| c.len()).fold(frames, usize::min);
         self.io_channels = io.len().min(2);
         let chans = self.io_channels;
         for ch in io.iter_mut().take(chans) {
             zero_non_finite(&mut ch[..frames]);
         }
+        // A block of one chunk meters its input in the output meters' pass, so the two chains of
+        // additions overlap: the input is kept as the meters read it, before anything changes it.
+        // Not for an empty block (a channel shorter than `frames`), whose input meters stay as they were.
+        let late_input_meters = frames > 0 && frames <= MAX_CHUNK;
+        if late_input_meters {
+            for (c, ch) in io.iter().enumerate().take(chans) {
+                self.input_copy.ch(c)[..frames].copy_from_slice(&ch[..frames]);
+            }
+        }
         let mut offset = 0;
         while offset < frames {
             let count = MAX_CHUNK.min(frames - offset);
-            self.process_host_chunk(values, io, sidechain, offset, count);
+            self.process_host_chunk(values, io, sidechain, offset, count, !late_input_meters);
             offset += count;
         }
         let mut recovered = false;
@@ -801,12 +928,14 @@ impl Engine {
             self.audition_band.reset_state();
             self.shared.nonfinite_recoveries.fetch_add(1, Ordering::Relaxed);
         }
-        self.update_meters(io, frames);
+        self.update_meters(io, frames, late_input_meters);
         self.push_analyzer(true, io, frames);
-        self.shared.last_audio_ms.fetch_add(1, Ordering::Relaxed);
+        // Only the audio thread writes it: no read-modify-write needed.
+        let ran = self.shared.last_audio_ms.load(Ordering::Relaxed);
+        self.shared.last_audio_ms.store(ran.wrapping_add(1), Ordering::Relaxed);
     }
 
-    fn process_host_chunk(&mut self, v: &[f32], io: &mut [&mut [f32]], sidechain: Option<&[&[f32]]>, off: usize, n: usize) {
+    fn process_host_chunk(&mut self, v: &[f32], io: &mut [&mut [f32]], sidechain: Option<&[&[f32]]>, off: usize, n: usize, meter_input: bool) {
         let chans = self.io_channels;
         let mut chunk: [&mut [f32]; 2] = Default::default();
         {
@@ -817,7 +946,9 @@ impl Engine {
             }
         }
         let main = &mut chunk[..chans];
-        self.update_input_meters(main, n);
+        if meter_input {
+            self.update_input_meters(main, n);
+        }
         self.input_gain_db.set_target(v[g::INPUT_GAIN]);
         if self.input_gain_db.is_smoothing() {
             for i in 0..n {
@@ -827,7 +958,7 @@ impl Engine {
                 }
             }
         } else {
-            let gain = rm::db_to_gain(self.input_gain_db.current()) as f32;
+            let gain = self.input_gain.gain(self.input_gain_db.current());
             if (gain - 1.0).abs() > 1.0e-6 {
                 for ch in main.iter_mut() {
                     for s in ch.iter_mut() {
@@ -885,16 +1016,25 @@ impl Engine {
     }
 
     fn process_core(&mut self, v: &[f32], buf: &mut [&mut [f32]], n: usize, sc: Option<(&[f32], &[f32])>) {
-        let mut params = self.params;
-        read_bands(v, &mut params);
-        self.params = params;
-        let solo = any_solo(&params);
-        self.set_smoother_targets(&params, solo, v);
-        let ultra = v[g::ULTRA_PRECISION] > 0.5;
-        for b in self.bands.iter_mut().chain(self.split_tail_bands.iter_mut()) {
-            b.set_ultra_precision(ultra);
+        let Some(mut params) = self.params.take() else { return };
+        // Everything in this branch is a pure function of the values, or idempotent for them.
+        self.fresh = self.params_serial != Some(self.values_serial);
+        if self.fresh {
+            self.params_serial = Some(self.values_serial);
+            read_bands(v, &mut params);
+            self.solo = any_solo(&params);
+            self.any_dynamic = params.iter().any(|b| b.dynamic && rm::supports_dynamics(b.ty) && is_audible(b, self.solo));
+            self.set_smoother_targets(&params, self.solo, v);
+            let ultra = v[g::ULTRA_PRECISION] > 0.5;
+            for b in self.bands.iter_mut().chain(self.split_tail_bands.iter_mut()) {
+                b.set_ultra_precision(ultra);
+            }
+            self.update_split_flags(&params);
+            self.targets_applied = false;
+            self.bands_settled = false;
+            self.graph_dirty = true;
         }
-        self.update_split_flags(&params);
+        let solo = self.solo;
         let wanted = self.read_latency_config(&params, solo, v);
         let mut latched_now = false;
         let was_primed = self.latency_primed;
@@ -943,9 +1083,11 @@ impl Engine {
                 hold_silent = true;
             }
         }
-        let dplus = v[g::DIGITAL_PLUS] as i32;
-        for b in self.bands.iter_mut().chain(self.split_tail_bands.iter_mut()) {
-            b.set_digital_plus_steps(dplus);
+        if self.fresh {
+            let dplus = v[g::DIGITAL_PLUS] as i32;
+            for b in self.bands.iter_mut().chain(self.split_tail_bands.iter_mut()) {
+                b.set_digital_plus_steps(dplus);
+            }
         }
         self.split_delay_samples = if self.split_engaged { self.split_separator.latency_samples() } else { 0 };
         self.shared.lp_omits_split.store(self.any_split_bands && linear, Ordering::Relaxed);
@@ -961,7 +1103,7 @@ impl Engine {
             self.last_window_parameter = wp;
             self.last_curve_request = None;
         }
-        if self.shared.force_kernel.swap(false, Ordering::Relaxed) {
+        if self.shared.force_kernel.load(Ordering::Relaxed) && self.shared.force_kernel.swap(false, Ordering::Relaxed) {
             self.last_curve_request = None;
             self.curve_submit_pending = true;
         }
@@ -1021,6 +1163,7 @@ impl Engine {
         self.apply_monitor(buf, n);
         self.apply_latency_transition(buf, n);
         self.publish_applied_graph(&params, solo);
+        self.params = Some(params);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1043,7 +1186,11 @@ impl Engine {
             self.side_linear.set_current_and_target(side_db_to_linear(v[g::SIDE_GAIN]));
             self.pan_position.set_current_and_target(pan_to_position(v[g::OUTPUT_PAN]));
             self.bypass_wet.set_current_and_target(0.0);
-            self.apply_band_targets(params, None, true);
+            if !self.targets_applied {
+                self.apply_band_targets(params, None, true);
+                self.targets_applied = true;
+            }
+            self.bands_settled = false;
             self.was_fully_bypassed = true;
             return;
         }
@@ -1061,14 +1208,17 @@ impl Engine {
                 self.dry_input.ch(c)[..n].copy_from_slice(&ch[off..off + n]);
             }
         }
+        let any_dynamic = self.any_dynamic;
         // The detectors read the undelayed input: copy it out before the delay line rewrites the buffer.
         let mut det = std::mem::take(&mut self.detector_scratch);
-        for (c, ch) in buf.iter().enumerate().take(main_ch) {
-            det.ch(c)[..n].copy_from_slice(&ch[off..off + n]);
-        }
-        if main_ch < 2 {
-            let (l, r) = (&det.l, &mut det.r);
-            r[..n].copy_from_slice(&l[..n]);
+        if any_dynamic || needs_delayed_dry {
+            for (c, ch) in buf.iter().enumerate().take(main_ch) {
+                det.ch(c)[..n].copy_from_slice(&ch[off..off + n]);
+            }
+            if main_ch < 2 {
+                let (l, r) = (&det.l, &mut det.r);
+                r[..n].copy_from_slice(&l[..n]);
+            }
         }
         if self.lookahead_samples > 0 && !self.delay_l.is_empty() {
             for (c, ch) in buf.iter().enumerate().take(main_ch) {
@@ -1098,28 +1248,28 @@ impl Engine {
         if self.split_engaged {
             self.separate_split_streams(v, buf, off, n);
         }
-        let any_dynamic = params.iter().any(|b| b.dynamic && rm::supports_dynamics(b.ty) && is_audible(b, solo));
-        for i in 0..NUM_BANDS {
-            self.bands[i].set_pan(params[i].pan);
-            if self.bands[i].stereo_mode() != params[i].stereo_mode {
-                self.bands[i].set_stereo_mode(params[i].stereo_mode);
-                self.bands[i].reset_state();
+        // Pan and placement follow the values; every other path that sets them uses the same ones.
+        if self.fresh {
+            for i in 0..NUM_BANDS {
+                self.bands[i].set_pan(params[i].pan);
+                if self.bands[i].stereo_mode() != params[i].stereo_mode {
+                    self.bands[i].set_stereo_mode(params[i].stereo_mode);
+                    self.bands[i].reset_state();
+                }
             }
         }
-        let modulate = self.smoothers.iter().any(|s| {
-            s.log_frequency.is_smoothing() || s.gain_db.is_smoothing() || s.log_q.is_smoothing() || s.wet_mix.is_smoothing() || s.split_trans_db.is_smoothing() || s.split_tail_db.is_smoothing()
-        });
+        let modulate = !self.bands_settled
+            && self.smoothers.iter().any(|s| {
+                s.log_frequency.is_smoothing() || s.gain_db.is_smoothing() || s.log_q.is_smoothing() || s.wet_mix.is_smoothing() || s.split_trans_db.is_smoothing() || s.split_tail_db.is_smoothing()
+            });
         if !modulate && !any_dynamic {
-            for s in self.smoothers.iter_mut() {
-                let k = n as i32;
-                s.log_frequency.skip(k);
-                s.gain_db.skip(k);
-                s.log_q.skip(k);
-                s.wet_mix.skip(k);
-                s.split_trans_db.skip(k);
-                s.split_tail_db.skip(k);
+            // No smoother moves, so skipping them is a no-op, and the band targets are what the
+            // bands hold unless something designed them since.
+            if !self.targets_applied {
+                self.apply_band_targets(params, None, true);
+                self.targets_applied = true;
             }
-            self.apply_band_targets(params, None, true);
+            self.bands_settled = true;
             let mut mixes = [SliceMix::default(); NUM_BANDS];
             for i in 0..NUM_BANDS {
                 let w = self.smoothers[i].wet_mix.current();
@@ -1127,6 +1277,11 @@ impl Engine {
             }
             self.process_bands(v, buf, off, n, &mixes, linear, 0);
         } else {
+            self.targets_applied = false;
+            self.bands_settled = false;
+            // Each band's design inputs at the last interval. Nothing else designs the bands
+            // during this loop, and design_band_pair returns at once for inputs it has seen last.
+            let mut designed: [Option<[u32; 5]>; NUM_BANDS] = [None; NUM_BANDS];
             let mut pos = 0;
             while pos < n {
                 let count = CONTROL_INTERVAL.min(n - pos);
@@ -1153,7 +1308,13 @@ impl Engine {
                     let frequency = if s.log_frequency.is_smoothing() { s.log_frequency.current().exp() } else { rm::clamp_frequency(b.frequency, sr) };
                     let q = if s.log_q.is_smoothing() { s.log_q.current().exp() } else { rm::clamp_q(b.q) };
                     let gain = (if s.gain_db.is_smoothing() { s.gain_db.current() } else { b.gain_db }) + gain_offset[i];
-                    if self.design_band_pair(i, &b, frequency, gain, q, s.split_trans_db.current(), s.split_tail_db.current()) {
+                    let (trans, tail) = (s.split_trans_db.current(), s.split_tail_db.current());
+                    let inputs = [frequency, gain, q, trans, tail].map(f32::to_bits);
+                    if designed[i] == Some(inputs) {
+                        continue;
+                    }
+                    designed[i] = Some(inputs);
+                    if self.design_band_pair(i, &b, frequency, gain, q, trans, tail) {
                         self.shared.design_updates.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -1239,105 +1400,39 @@ impl Engine {
         }
     }
 
-    fn process_lane(band: &mut EqBand, dry: &mut [f32], data: &mut [f32], lane: usize, start: f32, end: f32) {
-        let n = data.len();
-        let unity = start >= 1.0 - 1.0e-6 && end >= 1.0 - 1.0e-6;
-        if unity {
-            band.process_channel(data, lane);
-            return;
-        }
-        let lane = lane.min(1);
-        dry[..n].copy_from_slice(data);
-        band.process_channel(data, lane);
-        for i in 0..n {
-            let t = (i + 1) as f32 / n as f32;
-            let m = start + (end - start) * t;
-            data[i] = dry[i] + m * (data[i] - dry[i]);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn process_lane_pair(band: &mut EqBand, dry: &mut Stereo, a: &mut [f32], b: &mut [f32], sa: f32, ea: f32, sb: f32, eb: f32) {
-        let n = a.len();
-        let ua = sa >= 1.0 - 1.0e-6 && ea >= 1.0 - 1.0e-6;
-        let ub = sb >= 1.0 - 1.0e-6 && eb >= 1.0 - 1.0e-6;
-        if !ua {
-            dry.l[..n].copy_from_slice(a);
-        }
-        if !ub {
-            dry.r[..n].copy_from_slice(b);
-        }
-        band.process_channel_pair(a, b, 0, 1);
-        let blend = |data: &mut [f32], d: &[f32], s: f32, e: f32| {
-            for i in 0..n {
-                let t = (i + 1) as f32 / n as f32;
-                let m = s + (e - s) * t;
-                data[i] = d[i] + m * (data[i] - d[i]);
-            }
-        };
-        if !ua {
-            blend(a, &dry.l, sa, ea);
-        }
-        if !ub {
-            blend(b, &dry.r, sb, eb);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_band_chain(chain: &mut [EqBand], was_dry: &mut [bool; NUM_BANDS], dry: &mut Stereo, mid: &mut [f32], side: &mut [f32], left: &mut [f32], right: Option<&mut [f32]>, mixes: &[SliceMix; NUM_BANDS]) {
-        let n = left.len();
-        let mut right = right;
-        for i in 0..NUM_BANDS {
-            let (s, e) = (mixes[i].start, mixes[i].end);
-            if s <= 1.0e-6 && e <= 1.0e-6 {
-                was_dry[i] = true;
-                continue;
-            }
-            let band = &mut chain[i];
-            if was_dry[i] {
-                band.reset_state();
-            }
-            was_dry[i] = false;
-            let Some(r) = right.as_deref_mut() else {
-                Self::process_lane(band, &mut dry.l, left, 0, s, e);
-                continue;
-            };
-            match band.stereo_mode() {
-                StereoMode::Stereo => {
-                    let (wl, wr) = rm::pan_weights(band.pan());
-                    Self::process_lane_pair(band, dry, left, r, s * wl as f32, e * wl as f32, s * wr as f32, e * wr as f32);
+    /// The bands of one chain, or of the split's two paths side by side, over their channels.
+    #[allow(clippy::type_complexity)]
+    fn run_band_chain(chains: [Option<(&mut [EqBand], &mut [bool; NUM_BANDS], &mut [f32], Option<&mut [f32]>)>; 2], mixes: &[SliceMix; NUM_BANDS]) {
+        let ramp = |s: f32, e: f32| (!(s >= 1.0 - 1.0e-6 && e >= 1.0 - 1.0e-6)).then_some((s, e));
+        let mut links = [[Link { band: 0, mode: StereoMode::Left, ramp: [None; 2] }; NUM_BANDS]; 2];
+        let mut io = [None, None];
+        for ((c, links), io) in chains.into_iter().zip(&mut links).zip(&mut io) {
+            let Some((chain, was_dry, left, right)) = c else { continue };
+            let mut count = 0;
+            for i in 0..NUM_BANDS {
+                let (s, e) = (mixes[i].start, mixes[i].end);
+                if s <= 1.0e-6 && e <= 1.0e-6 {
+                    was_dry[i] = true;
+                    continue;
                 }
-                StereoMode::Left => Self::process_lane(band, &mut dry.l, left, 0, s, e),
-                StereoMode::Right => Self::process_lane(band, &mut dry.r, r, 1, s, e),
-                StereoMode::MidSide => {
-                    for k in 0..n {
-                        mid[k] = 0.5 * (left[k] + r[k]);
-                        side[k] = 0.5 * (left[k] - r[k]);
-                    }
-                    let (wm, ws) = rm::pan_weights(band.pan());
-                    Self::process_lane_pair(band, dry, &mut mid[..n], &mut side[..n], s * wm as f32, e * wm as f32, s * ws as f32, e * ws as f32);
-                    for k in 0..n {
-                        left[k] = mid[k] + side[k];
-                        r[k] = mid[k] - side[k];
-                    }
+                let band = &mut chain[i];
+                if was_dry[i] {
+                    band.reset_state();
                 }
-                StereoMode::Mid | StereoMode::Side => {
-                    for k in 0..n {
-                        mid[k] = 0.5 * (left[k] + r[k]);
-                        side[k] = 0.5 * (left[k] - r[k]);
-                    }
-                    if band.stereo_mode() == StereoMode::Mid {
-                        Self::process_lane(band, &mut dry.l, &mut mid[..n], 0, s, e);
-                    } else {
-                        Self::process_lane(band, &mut dry.r, &mut side[..n], 1, s, e);
-                    }
-                    for k in 0..n {
-                        left[k] = mid[k] + side[k];
-                        r[k] = mid[k] - side[k];
-                    }
-                }
+                was_dry[i] = false;
+                let mode = if right.is_some() { band.stereo_mode() } else { StereoMode::Left };
+                let ramps = if matches!(mode, StereoMode::Stereo | StereoMode::MidSide) {
+                    let (wa, wb) = rm::pan_weights(band.pan());
+                    [ramp(s * wa as f32, e * wa as f32), ramp(s * wb as f32, e * wb as f32)]
+                } else {
+                    [ramp(s, e), None]
+                };
+                links[count] = Link { band: i, mode, ramp: ramps };
+                count += 1;
             }
+            *io = Some(ChainIo { bands: chain, links: &links[..count], left, right });
         }
+        EqBand::process_chains(io);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1352,18 +1447,16 @@ impl Engine {
         if !self.split_engaged {
             let (a, b) = buf.split_at_mut(1);
             let right = if chans > 1 { Some(&mut b[0][off..off + n]) } else { None };
-            Self::run_band_chain(&mut self.bands, &mut self.band_was_dry, &mut self.band_dry, &mut self.mid, &mut self.side, &mut a[0][off..off + n], right, mixes);
+            Self::run_band_chain([Some((&mut self.bands, &mut self.band_was_dry, &mut a[0][off..off + n], right)), None], mixes);
             return;
         }
         {
-            let Stereo { l, r } = &mut self.split_trans;
-            let right = if chans > 1 { Some(&mut r[seg_pos..seg_pos + n]) } else { None };
-            Self::run_band_chain(&mut self.bands, &mut self.band_was_dry, &mut self.band_dry, &mut self.mid, &mut self.side, &mut l[seg_pos..seg_pos + n], right, mixes);
-        }
-        {
-            let Stereo { l, r } = &mut self.split_tonal;
-            let right = if chans > 1 { Some(&mut r[seg_pos..seg_pos + n]) } else { None };
-            Self::run_band_chain(&mut self.split_tail_bands, &mut self.tail_was_dry, &mut self.band_dry, &mut self.mid, &mut self.side, &mut l[seg_pos..seg_pos + n], right, mixes);
+            let (Stereo { l: tl, r: tr }, Stereo { l: sl, r: sr }) = (&mut self.split_trans, &mut self.split_tonal);
+            let span = seg_pos..seg_pos + n;
+            let (tr, sr) = if chans > 1 { (Some(&mut tr[span.clone()]), Some(&mut sr[span.clone()])) } else { (None, None) };
+            let trans = (&mut self.bands[..], &mut self.band_was_dry, &mut tl[span.clone()], tr);
+            let tonal = (&mut self.split_tail_bands[..], &mut self.tail_was_dry, &mut sl[span], sr);
+            Self::run_band_chain([Some(trans), Some(tonal)], mixes);
         }
         let solo_mode = v[g::SPLIT_SOLO] as i32;
         let tg = if solo_mode == 2 { 0.0 } else { 1.0 };
@@ -1409,7 +1502,7 @@ impl Engine {
                 }
             }
         } else {
-            let gain = rm::db_to_gain(self.output_gain_db.current()) as f32;
+            let gain = self.output_gain.gain(self.output_gain_db.current());
             if (gain - 1.0).abs() > 1.0e-6 {
                 for ch in buf.iter_mut().take(chans) {
                     for s in ch[off..off + n].iter_mut() {
@@ -1426,20 +1519,32 @@ impl Engine {
         let sr = self.current_sample_rate;
         if v[g::AUTO_GAIN] > 0.5 {
             const PROBES: [f64; 7] = [80.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0];
-            let mut count = 0;
+            let mut key: AutoGainKey = ([(FilterType::Bell, 0, 0, 0, 0); NUM_BANDS], 0, sr.to_bits());
             for b in params.iter().filter(|b| is_audible(b, solo)) {
-                self.auto_gain_designs[count] = rm::design_band(b.ty, b.frequency, b.gain_db, b.q, b.slope_db, sr);
-                count += 1;
+                key.0[key.1] = (b.ty, b.frequency.to_bits(), b.gain_db.to_bits(), b.q.to_bits(), b.slope_db);
+                key.1 += 1;
             }
-            let mut sum = 0.0;
-            for f in PROBES {
-                let mut m = 1.0;
-                for d in &self.auto_gain_designs[..count] {
-                    m *= rm::designed_magnitude(d, f, sr);
+            let comp = match &self.auto_gain {
+                Some((k, comp)) if *k == key => *comp,
+                _ => {
+                    let mut count = 0;
+                    for b in params.iter().filter(|b| is_audible(b, solo)) {
+                        self.auto_gain_designs[count] = rm::design_band(b.ty, b.frequency, b.gain_db, b.q, b.slope_db, sr);
+                        count += 1;
+                    }
+                    let mut sum = 0.0;
+                    for f in PROBES {
+                        let mut m = 1.0;
+                        for d in &self.auto_gain_designs[..count] {
+                            m *= rm::designed_magnitude(d, f, sr);
+                        }
+                        sum += m;
+                    }
+                    let comp = ((PROBES.len() as f64 / sum.max(1.0e-6)) as f32).clamp(0.25, 4.0);
+                    self.auto_gain = Some((key, comp));
+                    comp
                 }
-                sum += m;
-            }
-            let comp = ((PROBES.len() as f64 / sum.max(1.0e-6)) as f32).clamp(0.25, 4.0);
+            };
             for ch in buf.iter_mut().take(chans) {
                 for s in ch[off..off + n].iter_mut() {
                     *s *= comp;
@@ -1510,9 +1615,8 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn advance_dynamics(&mut self, params: &[BandState; NUM_BANDS], solo: bool, linear: bool, det: &Stereo, seg_off: usize, seg_n: usize, pos: usize, count: usize, gain_offset: &mut [f32; NUM_BANDS], sc: Option<(&[f32], &[f32])>) {
         let sr = self.current_sample_rate;
-        // The mid and side scratch are free until the band chain runs: they hold the delayed detector.
-        let mut scratch_l = std::mem::take(&mut self.mid);
-        let mut scratch_r = std::mem::take(&mut self.side);
+        let mut dynamic = [0; NUM_BANDS];
+        let mut found = 0;
         for i in 0..NUM_BANDS {
             gain_offset[i] = 0.0;
             let b = &params[i];
@@ -1520,94 +1624,116 @@ impl Engine {
                 self.shared.dyn_gain_db[i].store(0.0);
                 continue;
             }
-            let s = &self.smoothers[i];
-            let frequency = if s.log_frequency.is_smoothing() { s.log_frequency.current().exp() } else { rm::clamp_frequency(b.frequency, sr) };
-            let q = if s.log_q.is_smoothing() { s.log_q.current().exp() } else { rm::clamp_q(b.q) };
-            let df = if b.dyn_det_link { frequency } else { rm::clamp_frequency(b.dyn_det_freq, sr) };
-            let dq = if b.dyn_det_link { q } else { rm::clamp_q(b.dyn_det_q) };
-            self.dynamics[i].set_trigger_filter(df as f64, dq as f64);
-            self.dynamics[i].set_relative_filter(rm::clamp_frequency(b.dyn_rel_freq, sr) as f64, rm::clamp_q(b.dyn_rel_q) as f64);
-            let external = b.dyn_source == 5 && sc.is_some();
-            let mut left: &[f32] = &det.l[pos..pos + count];
-            let mut right: &[f32] = &det.r[pos..pos + count];
-            if (self.lookahead_samples > 0 || self.split_delay_samples > 0) && !self.delay_l.is_empty() {
-                let lead = ((b.dyn_lookahead_ms as f64 * 0.001 * sr).round() as i64).clamp(0, self.lookahead_samples as i64) as usize;
-                let extra = self.lookahead_samples - lead + self.split_delay_samples;
-                for k in 0..count {
-                    let age = (seg_n - 1 - (pos + k)) + extra;
-                    if external {
-                        scratch_l[k] = self.read_side_delay(0, age);
-                        scratch_r[k] = self.read_side_delay(1, age);
-                    } else {
-                        scratch_l[k] = self.read_delay(0, age);
-                        scratch_r[k] = self.read_delay(1, age);
+            dynamic[found] = i;
+            found += 1;
+        }
+        // Four bands at a time share the detector loop, a band per vector lane.
+        let mut delayed_input = [[[0.0f32; CONTROL_INTERVAL]; 2]; 4];
+        for group in dynamic[..found].chunks(4) {
+            let none = Inputs { left: &[], right: &[], mix: Mix::Energy, rel_left: None, rel_right: None, rel_mix: Mix::Energy };
+            let mut bands = [(0, none, DynSettings::default()); 4];
+            for ((slot, &i), [delayed_l, delayed_r]) in bands.iter_mut().zip(group).zip(delayed_input.iter_mut()) {
+                let b = &params[i];
+                let s = &self.smoothers[i];
+                let frequency = if s.log_frequency.is_smoothing() { s.log_frequency.current().exp() } else { rm::clamp_frequency(b.frequency, sr) };
+                let q = if s.log_q.is_smoothing() { s.log_q.current().exp() } else { rm::clamp_q(b.q) };
+                let df = if b.dyn_det_link { frequency } else { rm::clamp_frequency(b.dyn_det_freq, sr) };
+                let dq = if b.dyn_det_link { q } else { rm::clamp_q(b.dyn_det_q) };
+                self.dynamics[i].set_trigger_filter(df as f64, dq as f64);
+                self.dynamics[i].set_relative_filter(rm::clamp_frequency(b.dyn_rel_freq, sr) as f64, rm::clamp_q(b.dyn_rel_q) as f64);
+                let external = b.dyn_source == 5 && sc.is_some();
+                let mut left: &[f32] = &det.l[pos..pos + count];
+                let mut right: &[f32] = &det.r[pos..pos + count];
+                if (self.lookahead_samples > 0 || self.split_delay_samples > 0) && !self.delay_l.is_empty() {
+                    let lead = ((b.dyn_lookahead_ms as f64 * 0.001 * sr).round() as i64).clamp(0, self.lookahead_samples as i64) as usize;
+                    let extra = self.lookahead_samples - lead + self.split_delay_samples;
+                    // read_line for ages oldest..oldest-count+1, one or two copies instead of a division per sample.
+                    let read_run = |line: &[f32], out: &mut [f32]| {
+                        let oldest = (seg_n - 1 - pos) + extra;
+                        if line.len() <= oldest {
+                            for (k, o) in out.iter_mut().enumerate() {
+                                *o = Self::read_line(line, self.delay_write, oldest - k);
+                            }
+                            return;
+                        }
+                        let start = (self.delay_write as i64 - 1 - oldest as i64).rem_euclid(line.len() as i64) as usize;
+                        let first = out.len().min(line.len() - start);
+                        let (head, tail) = out.split_at_mut(first);
+                        head.copy_from_slice(&line[start..start + first]);
+                        tail.copy_from_slice(&line[..tail.len()]);
+                    };
+                    let (from_l, from_r) = if external { (&self.side_delay_l, &self.side_delay_r) } else { (&self.delay_l, &self.delay_r) };
+                    read_run(from_l, &mut delayed_l[..count]);
+                    read_run(from_r, &mut delayed_r[..count]);
+                    left = &delayed_l[..count];
+                    right = &delayed_r[..count];
+                } else if external {
+                    if let Some((l, r)) = sc {
+                        left = &l[seg_off + pos..seg_off + pos + count];
+                        right = &r[seg_off + pos..seg_off + pos + count];
                     }
                 }
-                left = &scratch_l[..count];
-                right = &scratch_r[..count];
-            } else if external {
-                if let Some((l, r)) = sc {
-                    left = &l[seg_off + pos..seg_off + pos + count];
-                    right = &r[seg_off + pos..seg_off + pos + count];
-                }
-            }
-            let mix = if external {
-                Mix::Energy
-            } else {
-                match b.dyn_source {
+                let mix = if external {
+                    Mix::Energy
+                } else {
+                    match b.dyn_source {
+                        1 => Mix::Left,
+                        2 => Mix::Right,
+                        3 => Mix::Mid,
+                        4 => Mix::Side,
+                        _ => match b.stereo_mode {
+                            StereoMode::Left => Mix::Left,
+                            StereoMode::Right => Mix::Right,
+                            StereoMode::Mid => Mix::Mid,
+                            StereoMode::Side => Mix::Side,
+                            _ => Mix::Energy,
+                        },
+                    }
+                };
+                let rel_mix = match b.dyn_rel_source {
                     1 => Mix::Left,
                     2 => Mix::Right,
                     3 => Mix::Mid,
                     4 => Mix::Side,
-                    _ => match b.stereo_mode {
-                        StereoMode::Left => Mix::Left,
-                        StereoMode::Right => Mix::Right,
-                        StereoMode::Mid => Mix::Mid,
-                        StereoMode::Side => Mix::Side,
-                        _ => Mix::Energy,
-                    },
+                    _ => Mix::Energy,
+                };
+                let (rel_left, rel_right) = match (b.dyn_rel_source == 5, sc) {
+                    (true, Some((l, r))) => (Some(&l[seg_off + pos..seg_off + pos + count]), Some(&r[seg_off + pos..seg_off + pos + count])),
+                    _ => (None, None),
+                };
+                let settings = DynSettings {
+                    threshold_db: b.dyn_threshold_db,
+                    knee_db: b.dyn_knee_db,
+                    attack_ms: b.dyn_attack_ms,
+                    release_ms: b.dyn_release_ms,
+                    transient_percent: b.dyn_transient,
+                    automatic: b.dyn_auto,
+                    relative_percent: b.dyn_relative,
+                    relative_free: b.dyn_rel_free,
+                    modern: b.dyn_below_on || b.dyn_above_on,
+                    below_on: b.dyn_below_on,
+                    below_range_db: b.dyn_below_range_db,
+                    below_ratio: b.dyn_below_ratio,
+                    above_on: b.dyn_above_on,
+                    above_range_db: b.dyn_above_range_db,
+                    above_ratio: b.dyn_above_ratio,
+                    action: b.dyn_action,
+                    range_db: b.dyn_range_db,
+                };
+                *slot = (i, Inputs { left, right, mix, rel_left, rel_right, rel_mix }, settings);
+            }
+            let bands = &bands[..group.len()];
+            let mut offsets = [0.0; 4];
+            DynamicsEngine::advance_lanes(&mut self.dynamics, bands, &mut offsets);
+            for (&(i, ..), off_db) in bands.iter().zip(offsets) {
+                self.shared.dyn_threshold_db[i].store(self.dynamics[i].last_threshold_db());
+                self.shared.dyn_envelope_db[i].store(self.dynamics[i].envelope_db());
+                if !linear {
+                    gain_offset[i] = off_db;
+                    self.shared.dyn_gain_db[i].store(off_db);
                 }
-            };
-            let rel_mix = match b.dyn_rel_source {
-                1 => Mix::Left,
-                2 => Mix::Right,
-                3 => Mix::Mid,
-                4 => Mix::Side,
-                _ => Mix::Energy,
-            };
-            let (rl, rr) = match (b.dyn_rel_source == 5, sc) {
-                (true, Some((l, r))) => (Some(&l[seg_off + pos..seg_off + pos + count]), Some(&r[seg_off + pos..seg_off + pos + count])),
-                _ => (None, None),
-            };
-            let settings = DynSettings {
-                threshold_db: b.dyn_threshold_db,
-                knee_db: b.dyn_knee_db,
-                attack_ms: b.dyn_attack_ms,
-                release_ms: b.dyn_release_ms,
-                transient_percent: b.dyn_transient,
-                automatic: b.dyn_auto,
-                relative_percent: b.dyn_relative,
-                relative_free: b.dyn_rel_free,
-                modern: b.dyn_below_on || b.dyn_above_on,
-                below_on: b.dyn_below_on,
-                below_range_db: b.dyn_below_range_db,
-                below_ratio: b.dyn_below_ratio,
-                above_on: b.dyn_above_on,
-                above_range_db: b.dyn_above_range_db,
-                above_ratio: b.dyn_above_ratio,
-                action: b.dyn_action,
-                range_db: b.dyn_range_db,
-            };
-            let off_db = self.dynamics[i].advance(Some(left), Some(right), count, mix, rl, rr, rel_mix, &settings);
-            self.shared.dyn_threshold_db[i].store(self.dynamics[i].last_threshold_db());
-            self.shared.dyn_envelope_db[i].store(self.dynamics[i].envelope_db());
-            if !linear {
-                gain_offset[i] = off_db;
-                self.shared.dyn_gain_db[i].store(off_db);
             }
         }
-        self.mid = scratch_l;
-        self.side = scratch_r;
     }
 
     fn apply_detector_audition(&mut self, buf: &mut [&mut [f32]], off: usize, n: usize, params: &[BandState; NUM_BANDS]) {
@@ -1670,40 +1796,50 @@ impl Engine {
         }
     }
 
+    /// Both channels in one pass (a mono block measures its one channel twice and stores it once):
+    /// two independent sums, each still added in sample order.
     fn update_input_meters(&mut self, buf: &[&mut [f32]], n: usize) {
-        for (c, ch) in buf.iter().enumerate().take(2) {
-            let mut peak = 0.0f32;
-            let mut sum = 0.0f64;
-            for &s in &ch[..n] {
-                peak = peak.max(s.abs());
-                sum += s as f64 * s as f64;
+        let chans = buf.len().min(2);
+        let (mut peak, mut sum) = ([0.0f32; 2], [0.0f64; 2]);
+        for (&a, &b) in buf[0][..n].iter().zip(&buf[chans - 1][..n]) {
+            peak = [peak[0].max(a.abs()), peak[1].max(b.abs())];
+            sum[0] += a as f64 * a as f64;
+            sum[1] += b as f64 * b as f64;
+        }
+        self.store_input_meters(chans, peak, sum, n);
+    }
+
+    fn store_input_meters(&self, chans: usize, peak: [f32; 2], sum: [f64; 2], n: usize) {
+        for c in 0..chans {
+            self.shared.input_peak[c].store(peak[c]);
+            if peak[c] > self.shared.input_max_peak.load() {
+                self.shared.input_max_peak.store(peak[c]);
             }
-            self.shared.input_peak[c].store(peak);
-            if peak > self.shared.input_max_peak.load() {
-                self.shared.input_max_peak.store(peak);
-            }
-            self.shared.input_rms[c].store((sum / n.max(1) as f64).sqrt() as f32);
+            self.shared.input_rms[c].store((sum[c] / n.max(1) as f64).sqrt() as f32);
         }
     }
 
-    fn update_meters(&mut self, buf: &[&mut [f32]], n: usize) {
-        let release = 0.1f64.powf(1.0 / (0.35 * self.current_sample_rate.max(1.0))) as f32;
-        for (c, ch) in buf.iter().enumerate().take(2) {
-            let mut state = self.shared.meter_peak[c].load();
-            let mut block_peak = 0.0f32;
-            let mut sum = 0.0f64;
-            for &s in &ch[..n] {
-                let m = s.abs();
-                block_peak = block_peak.max(m);
-                state = m.max(state * release);
-                sum += s as f64 * s as f64;
+    /// The output meters; with `input_meters`, also the input meters of `input_copy`.
+    fn update_meters(&mut self, buf: &[&mut [f32]], n: usize, input_meters: bool) {
+        let chans = buf.len().min(2);
+        let state = [self.shared.meter_peak[0].load(), self.shared.meter_peak[chans - 1].load()];
+        let (l, r) = (&buf[0][..n], &buf[chans - 1][..n]);
+        let ((state, block_peak, sum), (in_peak, in_sum)) = if input_meters {
+            let input = (&self.input_copy.l[..n], if chans > 1 { &self.input_copy.r[..n] } else { &self.input_copy.l[..n] });
+            meter_pass::<true>(l, r, input, state, self.meter_release)
+        } else {
+            (output_meter_pass(l, r, state, self.meter_release), ([0.0; 2], [0.0; 2]))
+        };
+        if input_meters {
+            self.store_input_meters(chans, in_peak, in_sum, n);
+        }
+        for c in 0..chans {
+            self.shared.meter_peak[c].store(state[c]);
+            self.shared.meter_rms[c].store((sum[c] / n.max(1) as f64).sqrt() as f32);
+            if block_peak[c] > self.shared.meter_max_peak.load() {
+                self.shared.meter_max_peak.store(block_peak[c]);
             }
-            self.shared.meter_peak[c].store(state);
-            self.shared.meter_rms[c].store((sum / n.max(1) as f64).sqrt() as f32);
-            if block_peak > self.shared.meter_max_peak.load() {
-                self.shared.meter_max_peak.store(block_peak);
-            }
-            if block_peak >= 0.999 {
+            if block_peak[c] >= 0.999 {
                 self.shared.meter_clipped.store(true, Ordering::Relaxed);
             }
         }
@@ -1781,9 +1917,22 @@ impl Engine {
     }
 
     fn publish_applied_graph(&mut self, params: &[BandState; NUM_BANDS], solo: bool) {
+        self.shared.lp_designs.store(self.linear_phase.completed_designs(), Ordering::Relaxed);
+        // Unchanged inputs rebuild the same snapshot; republish it only if someone else (the other
+        // engine, the editor's idle graph) published since.
+        let all = self.graph_dirty;
+        if !all && !self.graph_band_dirty.contains(&true) && self.shared.graph_generation.load(Ordering::Acquire) == self.graph_seen {
+            return;
+        }
+        self.graph_dirty = false;
+        let dirty = std::mem::replace(&mut self.graph_band_dirty, [false; NUM_BANDS]);
         let snap = &mut self.graph_scratch;
         snap.sample_rate = self.current_sample_rate;
         for i in 0..NUM_BANDS {
+            // The values and every other design are as the last build left them.
+            if !all && !dirty[i] {
+                continue;
+            }
             let b = &params[i];
             let d = &mut snap.bands[i];
             d.commanded_active = b.active;
@@ -1814,13 +1963,23 @@ impl Engine {
                 d.stage_count = 0;
             }
         }
+        // Count before publishing: an idle graph the editor publishes meanwhile counts after it.
+        self.graph_seen = self.shared.graph_generation.fetch_add(1, Ordering::Release) + 1;
         self.shared.graph.publish(**snap);
-        self.shared.graph_generation.fetch_add(1, Ordering::Release);
-        self.shared.lp_designs.store(self.linear_phase.completed_designs(), Ordering::Relaxed);
     }
 
     pub fn latency(&self) -> usize {
         self.reported_latency_base
+    }
+
+    #[doc(hidden)]
+    pub fn hold_kernel_designs(&self, hold: bool) {
+        self.linear_phase.hold_designs(hold);
+    }
+
+    #[doc(hidden)]
+    pub fn kernel_designs_settled(&self) -> bool {
+        self.linear_phase.designs_settled()
     }
 }
 
@@ -1871,4 +2030,69 @@ pub fn build_idle_graph(values: &[f32], sample_rate: f64) -> GraphSnapshot {
 /// Envelope readout helper for the editor.
 pub fn env_db(g: f32) -> f32 {
     gain_to_db(g, -100.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One channel of the output meters computed sample by sample, as before the fold.
+    fn per_sample(x: &[f32], mut state: f32, release: f32) -> (f32, f32, f64) {
+        let (mut peak, mut sum) = (0.0f32, 0.0f64);
+        for &s in x {
+            let m = s.abs();
+            peak = peak.max(m);
+            state = m.max(state * release);
+            sum += s as f64 * s as f64;
+        }
+        (state, peak, sum)
+    }
+
+    #[test]
+    fn folded_output_meter_is_bit_exact_with_the_per_sample_recurrence() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for ftz in [false, true] {
+            let _guard = ftz.then(openplugin::core::DenormalGuard::new);
+            for trial in 0..20_000 {
+                let release = [0.1f64.powf(1.0 / (0.35 * 48000.0)) as f32, 0.1f64.powf(1.0 / (0.35 * 22050.0)) as f32, 0.5, 0.97][trial % 4];
+                // Audio, silence, signed zeros, subnormals and loud peaks, from states that decay
+                // into the subnormal range.
+                let n = (rnd() % 80) as usize;
+                let mut sample = || match rnd() % 8 {
+                    0 | 1 => 0.0,
+                    2 => -0.0,
+                    3 => f32::from_bits((rnd() % 0x0080_0000) as u32) * if rnd() % 2 == 0 { 1.0 } else { -1.0 },
+                    4 => 4.0e-38 * (rnd() % 1000) as f32 / 1000.0,
+                    5 => 8.0,
+                    _ => (rnd() % 2_000_001) as f32 / 1_000_000.0 - 1.0,
+                };
+                let l: Vec<f32> = (0..n).map(|_| sample()).collect();
+                let r: Vec<f32> = (0..n).map(|_| sample()).collect();
+                let state = [[0.0, 1.0, 3.0e-38, 1.2e-38][trial % 4], f32::from_bits((rnd() % 0x3f80_0000) as u32)];
+                let (s, p, q) = output_meter_pass(&l, &r, state, release);
+                for (c, x) in [&l, &r].into_iter().enumerate() {
+                    let (ws, wp, wq) = per_sample(x, state[c], release);
+                    assert_eq!((s[c].to_bits(), p[c].to_bits(), q[c].to_bits()), (ws.to_bits(), wp.to_bits(), wq.to_bits()), "trial {trial}, ftz {ftz}, channel {c}");
+                }
+                // The input meters taken in the same pass: the output's as above, the input's as
+                // update_input_meters' own loop takes them.
+                let (x, y): (Vec<f32>, Vec<f32>) = (r.iter().rev().copied().collect(), l.iter().map(|v| v * -3.0).collect());
+                let ((s2, p2, q2), (ip, is)) = meter_pass::<true>(&l, &r, (&x, &y), state, release);
+                assert_eq!((s2.map(f32::to_bits), p2.map(f32::to_bits), q2.map(f64::to_bits)), (s.map(f32::to_bits), p.map(f32::to_bits), q.map(f64::to_bits)), "trial {trial}, ftz {ftz}");
+                let (mut wp, mut ws) = ([0.0f32; 2], [0.0f64; 2]);
+                for (&a, &b) in x.iter().zip(&y) {
+                    wp = [wp[0].max(a.abs()), wp[1].max(b.abs())];
+                    ws[0] += a as f64 * a as f64;
+                    ws[1] += b as f64 * b as f64;
+                }
+                assert_eq!((ip.map(f32::to_bits), is.map(f64::to_bits)), (wp.map(f32::to_bits), ws.map(f64::to_bits)), "trial {trial}, ftz {ftz}");
+            }
+        }
+    }
 }

@@ -370,25 +370,35 @@ impl Analyzer {
         if source == 0 {
             let pre = self.path(&self.pre, r, sample_rate, tilt, centre);
             gfx::polyline(s, &pre, p.pre_spectrum, 1.0);
-        } else {
-            gfx::text(s, (r.0 + 8.0, r.1 + 8.0, 90.0, 14.0), if source == 1 { "PRE" } else { "SIDECHAIN" }, 11.0, alpha(p.scope_ink, 0.8), Align::Left);
+        }
+        // Tags stack down the left, under the graph's frequency labels and right of its dB labels.
+        let ink = alpha(p.scope_ink, 0.85);
+        let mut tags: Vec<String> = Vec::new();
+        if source != 0 {
+            tags.push(if source == 1 { "PRE" } else { "SIDECHAIN" }.into());
         }
         if tilt.abs() > 0.05 {
-            gfx::text(s, (r.0 + 8.0, r.1 + 24.0, 110.0, 14.0), &format!("TILT {:.1}", tilt), 11.0, alpha(p.scope_ink, 0.8), Align::Left);
+            tags.push(format!("TILT {:.1}", tilt));
         }
         if self.frozen {
-            let ink = alpha(p.scope_ink, 0.85);
-            gfx::text(s, (r.0 + r.2 - 78.0, r.1 + 8.0, 70.0, 14.0), "FROZEN", 11.0, ink, Align::Right);
+            tags.push("FROZEN".into());
+        }
+        let (tag_x, tag_y) = (r.0 + 34.0, r.1 + 22.0);
+        for (k, t) in tags.iter().enumerate() {
+            gfx::text(s, (tag_x, tag_y + 16.0 * k as f32, 120.0, 14.0), t, 11.0, ink, Align::Left);
+        }
+        if self.frozen {
             let (hz, db) = self.dominant_peak(sample_rate);
             if hz > 0.0 {
                 let x = r.0 + frequency_to_x(hz, r.2);
                 let y = r.1 + db_to_y(db, r.3);
                 gfx::line(s, x, y - 8.0, x, y + 8.0, ink, 1.0);
-                gfx::text(s, (x + 4.0, y - 16.0, 70.0, 14.0), &format!("{:.0} Hz", hz), 11.0, ink, Align::Left);
+                gfx::line(s, x - 8.0, y, x + 8.0, y, ink, 1.0);
+                super::graph::readout(s, r, x, y - 24.0, 6.0, &format!("{:.0} Hz", hz), 10.5, p.text_bright);
             }
         }
         if sh.spectral_active.load(Ordering::Relaxed) {
-            let top = r.1 + 26.0;
+            let top = r.1;
             let px_per_db = r.3 * 0.018;
             let mut cut = vec![Point::new(r.0, top)];
             let mut deepest = 0.0f32;
@@ -400,15 +410,18 @@ impl Analyzer {
             cut.push(Point::new(r.0 + r.2, top));
             let col = c(0xffb58cff);
             s.fill_poly(cut.clone(), alpha(col, 0.10), alpha(col, 0.55));
-            s.stroke_poly(cut, alpha(col, 0.95), 1.3, true);
+            // Only the hanging edge: the top of the curtain is the top of the plot.
+            gfx::polyline(s, &cut[1..cut.len() - 1], alpha(col, 0.9), 1.2);
             if deepest > 0.2 {
-                gfx::text(s, (r.0 + 8.0, top + 2.0, 70.0, 12.0), &format!("-{:.1} dB", deepest), 9.5, alpha(col, 0.95), Align::Left);
+                super::graph::readout(s, r, tag_x, tag_y + 16.0 * tags.len() as f32, 0.0, &format!("-{:.1} dB", deepest), 9.5, theme::accent_text(col, 0.2));
             }
         }
     }
 
     fn waiting(s: &mut Scene, r: R) {
-        gfx::text(s, r, "Waiting for audio...", 12.0, c(0xff8a949b), Align::Centre);
+        // The 3D and spectrogram wells are dark in every theme, so Light keeps a light grey here.
+        let p = theme::get();
+        gfx::text(s, r, "Waiting for audio...", 12.0, if p.light { c(0xff8a949b) } else { p.text_dim }, Align::Centre);
     }
 
     fn paint_waterfall(&self, s: &mut Scene, r: R) {

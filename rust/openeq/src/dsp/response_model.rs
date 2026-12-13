@@ -1014,64 +1014,494 @@ pub fn has_mixed_routing(s: &GraphSnapshot) -> bool {
     s.bands.iter().any(|b| b.audible && (b.stereo_mode != StereoMode::Stereo || b.pan.abs() > 1.0e-6))
 }
 
-/// Second-order all-pass coefficients for Digital+ phase compensation, grid-fitted.
-#[allow(clippy::too_many_arguments)]
-pub fn digital_plus_all_pass_coefficients(raw: &Raw, frequency: f32, sr: f64, low_ratio: f64, high_ratio: f64, existing_d1: &[f64], existing_d2: &[f64]) -> (f64, f64) {
-    let section = normalize_biquad(raw);
-    let (mut out_d1, mut out_d2) = (0.0, 0.0);
-    let mut best_error = 1.0e300;
-    let ap_phase = |d1: f64, d2: f64, w: f64| -> f64 {
-        let z = polar(1.0, -w);
-        ((real(d2) + z * d1 + z * z) / (real(1.0) + z * d1 + z * d2 * z)).arg()
-    };
-    for ri in 0..15 {
-        let r = 0.1 + 0.06 * ri as f64;
-        for ti in 0..9 {
-            let theta = 0.15 + 0.0875 * ti as f64;
-            let d1 = -2.0 * r * (theta * PI).cos();
-            let d2 = r * r;
-            let mut phases = [0.0; 5];
-            let mut freqs = [0.0; 5];
-            for k in 0..5 {
-                let ratio = low_ratio + (high_ratio - low_ratio) * k as f64 / 4.0;
-                let f = (frequency as f64 * ratio).clamp(1.0, sr * 0.49);
-                let w = 2.0 * PI * f / sr;
-                let mut phase = stage_phase(&section, f, sr) + ap_phase(d1, d2, w);
-                for (e1, e2) in existing_d1.iter().zip(existing_d2) {
-                    phase += ap_phase(*e1, *e2, w);
+const DP_LOW_RATIO: f64 = 0.5;
+const DP_HIGH_RATIO: f64 = 2.0;
+const DP_CANDIDATES: usize = 15 * 9;
+/// The candidates and a pad to fill whole vectors of two. The pad's phases are NaN, so its error is
+/// NaN and no search picks it.
+const DP_SLOTS: usize = DP_CANDIDATES + 1;
+
+fn all_pass_phase(d1: f64, d2: f64, z: C) -> f64 {
+    ((real(d2) + z * d1 + z * z) / (real(1.0) + z * d1 + z * d2 * z)).arg()
+}
+
+/// polar(1, theta) with its cosine and sine from separate calls, as the search has always been
+/// compiled: on some targets the compiler fuses the pair into one sincos call, whose sine can
+/// differ in the last bit, so the fusion must not depend on where this ends up inlined.
+fn unit_phasor(theta: f64) -> C {
+    if !theta.is_finite() {
+        return polar(1.0, theta);
+    }
+    c(theta.cos(), std::hint::black_box(theta).sin())
+}
+
+/// Digital+ phase compensation: second-order all-passes grid-fitted to a section's phase over
+/// 0.5..2 times the band frequency. The grid, the fit frequencies and the candidates' phases there
+/// depend only on the band frequency and the rate, so a band keeps them across the redesigns of a
+/// dynamic gain; a search then costs five section phases and the fits.
+#[derive(Clone)]
+pub struct DigitalPlusGrid {
+    key: Option<(u32, u64)>,
+    freqs: [f64; 5],
+    z: [C; 5],
+    sf: f64,
+    den: f64,
+    candidates: [(f64, f64); DP_CANDIDATES],
+    phases: [[f64; 5]; DP_CANDIDATES],
+    /// `phases` by fit frequency (`by_freq[k][c] == phases[c][k]`), then the NaN pad.
+    by_freq: [[f64; DP_SLOTS]; 5],
+}
+
+impl Default for DigitalPlusGrid {
+    fn default() -> Self {
+        Self {
+            key: None,
+            freqs: [0.0; 5],
+            z: [C::default(); 5],
+            sf: 0.0,
+            den: 0.0,
+            candidates: [(0.0, 0.0); DP_CANDIDATES],
+            phases: [[0.0; 5]; DP_CANDIDATES],
+            by_freq: [[f64::NAN; DP_SLOTS]; 5],
+        }
+    }
+}
+
+/// A grid point's squared distance from the line fitted through its unwrapped phases `p` at
+/// `freqs` (sum `sf`, fit denominator `den`).
+#[cfg(any(test, not(target_arch = "aarch64")))]
+fn fit_error(mut p: [f64; 5], freqs: &[f64; 5], sf: f64, den: f64) -> f64 {
+    for k in 1..5 {
+        while p[k] - p[k - 1] > PI {
+            p[k] -= 2.0 * PI;
+        }
+        while p[k] - p[k - 1] < -PI {
+            p[k] += 2.0 * PI;
+        }
+    }
+    let (mut sp, mut sfp) = (0.0, 0.0);
+    for k in 0..5 {
+        sp += p[k];
+        sfp += freqs[k] * p[k];
+    }
+    let slope = if den > 1.0e-12 { (5.0 * sfp - sf * sp) / den } else { 0.0 };
+    let intercept = (sp - slope * sf) / 5.0;
+    let mut error = 0.0;
+    for k in 0..5 {
+        let dd = p[k] - (slope * freqs[k] + intercept);
+        error += dd * dd;
+    }
+    error
+}
+
+/// The search with two grid points per vector, each lane doing the scalar search's operations in
+/// its order.
+#[cfg(target_arch = "aarch64")]
+mod neon_search {
+    use super::{DigitalPlusGrid, DP_SLOTS, PI};
+    use std::arch::aarch64::*;
+
+    /// `fit_error`'s two unwrap loops for one phase against the one before it: a step happens in
+    /// the lanes whose test holds, and the loop repeats while one still does.
+    #[inline(always)]
+    unsafe fn unwrap(mut x: float64x2_t, prev: float64x2_t) -> float64x2_t {
+        unsafe {
+            let (pi, neg_pi, two_pi) = (vdupq_n_f64(PI), vdupq_n_f64(-PI), vdupq_n_f64(2.0 * PI));
+            loop {
+                let m = vcgtq_f64(vsubq_f64(x, prev), pi);
+                if vmaxvq_u32(vreinterpretq_u32_u64(m)) == 0 {
+                    break;
                 }
-                phases[k] = phase;
-                freqs[k] = f;
+                x = vbslq_f64(m, vsubq_f64(x, two_pi), x);
             }
-            for k in 1..5 {
-                while phases[k] - phases[k - 1] > PI {
-                    phases[k] -= 2.0 * PI;
+            loop {
+                let m = vcltq_f64(vsubq_f64(x, prev), neg_pi);
+                if vmaxvq_u32(vreinterpretq_u32_u64(m)) == 0 {
+                    break;
                 }
-                while phases[k] - phases[k - 1] < -PI {
-                    phases[k] += 2.0 * PI;
+                x = vbslq_f64(m, vaddq_f64(x, two_pi), x);
+            }
+            x
+        }
+    }
+
+    /// The largest step between neighbouring phases, per lane. Max-number skips a NaN step,
+    /// whose unwrap tests fail too.
+    #[inline(always)]
+    unsafe fn max_step(p: &[float64x2_t; 5]) -> float64x2_t {
+        unsafe { vmaxnmq_f64(vmaxnmq_f64(vabdq_f64(p[1], p[0]), vabdq_f64(p[2], p[1])), vmaxnmq_f64(vabdq_f64(p[3], p[2]), vabdq_f64(p[4], p[3]))) }
+    }
+
+    /// The phases of the two points from column `c`: the section's (`base`), the point's, then the
+    /// placed all-passes' in order.
+    #[inline(always)]
+    unsafe fn phases(grid: &DigitalPlusGrid, base: &[float64x2_t; 5], placed: &[[f64; 5]], c: usize) -> [float64x2_t; 5] {
+        unsafe {
+            // SAFETY: the caller keeps c + 1 < DP_SLOTS, so each load reads two elements of its row.
+            let mut p: [float64x2_t; 5] = std::array::from_fn(|k| vaddq_f64(base[k], vld1q_f64(grid.by_freq[k].as_ptr().add(c))));
+            for e in placed {
+                for k in 0..5 {
+                    p[k] = vaddq_f64(p[k], vld1q_dup_f64(&e[k]));
                 }
             }
-            let (mut sf, mut sp, mut sff, mut sfp) = (0.0, 0.0, 0.0, 0.0);
+            p
+        }
+    }
+
+    /// `fit_error` after the unwraps.
+    #[inline(always)]
+    unsafe fn fit(p: &[float64x2_t; 5], f: &[float64x2_t; 5], sf: float64x2_t, den: Option<float64x2_t>) -> float64x2_t {
+        unsafe {
+            let zero = vdupq_n_f64(0.0);
+            let five = vdupq_n_f64(5.0);
+            let (mut sp, mut sfp) = (zero, zero);
             for k in 0..5 {
-                sf += freqs[k];
-                sp += phases[k];
-                sff += freqs[k] * freqs[k];
-                sfp += freqs[k] * phases[k];
+                sp = vaddq_f64(sp, p[k]);
+                sfp = vaddq_f64(sfp, vmulq_f64(f[k], p[k]));
             }
-            let den = 5.0 * sff - sf * sf;
-            let slope = if den > 1.0e-12 { (5.0 * sfp - sf * sp) / den } else { 0.0 };
-            let intercept = (sp - slope * sf) / 5.0;
-            let mut error = 0.0;
+            let slope = match den {
+                Some(den) => vdivq_f64(vsubq_f64(vmulq_f64(five, sfp), vmulq_f64(sf, sp)), den),
+                None => zero,
+            };
+            let intercept = vdivq_f64(vsubq_f64(sp, vmulq_f64(slope, sf)), five);
+            let mut error = zero;
             for k in 0..5 {
-                let dd = phases[k] - (slope * freqs[k] + intercept);
-                error += dd * dd;
+                let dd = vsubq_f64(p[k], vaddq_f64(vmulq_f64(slope, f[k]), intercept));
+                error = vaddq_f64(error, vmulq_f64(dd, dd));
+            }
+            error
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn search(grid: &DigitalPlusGrid, base: &[f64; 5], placed: &[[f64; 5]], mut errors: Option<&mut [f64; DP_SLOTS]>) -> Option<usize> {
+        let splat = |x: &[f64; 5]| [vdupq_n_f64(x[0]), vdupq_n_f64(x[1]), vdupq_n_f64(x[2]), vdupq_n_f64(x[3]), vdupq_n_f64(x[4])];
+        let (f, base) = (splat(&grid.freqs), splat(base));
+        let sf = vdupq_n_f64(grid.sf);
+        let den = (grid.den > 1.0e-12).then(|| vdupq_n_f64(grid.den));
+        let mut best = vdupq_n_f64(1.0e300);
+        let mut best_at = vdupq_n_u64(u64::MAX);
+        let mut at = vcombine_u64(vcreate_u64(0), vcreate_u64(1));
+        let two = vdupq_n_u64(2);
+        const { assert!(DP_SLOTS.is_multiple_of(4)) };
+        for c in (0..DP_SLOTS).step_by(4) {
+            // SAFETY: c + 3 < DP_SLOTS.
+            let (mut a, mut b) = unsafe { (phases(grid, &base, placed, c), phases(grid, &base, placed, c + 2)) };
+            // One test for both vectors: an unwrap step is rare.
+            if vmaxnmvq_f64(vmaxnmq_f64(unsafe { max_step(&a) }, unsafe { max_step(&b) })) > PI {
+                for k in 1..5 {
+                    // SAFETY: NEON only.
+                    unsafe {
+                        a[k] = unwrap(a[k], a[k - 1]);
+                        b[k] = unwrap(b[k], b[k - 1]);
+                    }
+                }
+            }
+            // Two fits side by side: each is one long dependency chain.
+            // SAFETY: NEON only.
+            let fits = unsafe { [fit(&a, &f, sf, den), fit(&b, &f, sf, den)] };
+            for (j, error) in fits.into_iter().enumerate() {
+                if let Some(e) = errors.as_deref_mut() {
+                    // SAFETY: c + 2 * j + 1 < DP_SLOTS.
+                    unsafe { vst1q_f64(e.as_mut_ptr().add(c + 2 * j), error) };
+                }
+                // Per lane, the scalar scan over that lane's points: strictly less replaces.
+                let less = vcltq_f64(error, best);
+                best = vbslq_f64(less, error, best);
+                best_at = vbslq_u64(less, at, best_at);
+                at = vaddq_u64(at, two);
+            }
+        }
+        // The first of equals over both lanes is the lower index. A lane that found nothing keeps
+        // 1e300 and u64::MAX.
+        let (e0, e1) = (vgetq_lane_f64::<0>(best), vgetq_lane_f64::<1>(best));
+        let (i0, i1) = (vgetq_lane_u64::<0>(best_at), vgetq_lane_u64::<1>(best_at));
+        let at = if e1 < e0 {
+            i1
+        } else if e0 < e1 {
+            i0
+        } else {
+            i0.min(i1)
+        };
+        (at != u64::MAX).then_some(at as usize)
+    }
+}
+
+impl DigitalPlusGrid {
+    fn prepare(&mut self, frequency: f32, sr: f64) {
+        let key = (frequency.to_bits(), sr.to_bits());
+        if self.key == Some(key) {
+            return;
+        }
+        let (mut sf, mut sff) = (0.0, 0.0);
+        for k in 0..5 {
+            let ratio = DP_LOW_RATIO + (DP_HIGH_RATIO - DP_LOW_RATIO) * k as f64 / 4.0;
+            let f = (frequency as f64 * ratio).clamp(1.0, sr * 0.49);
+            let w = 2.0 * PI * f / sr;
+            self.freqs[k] = f;
+            self.z[k] = unit_phasor(-w);
+            sf += f;
+            sff += f * f;
+        }
+        self.sf = sf;
+        self.den = 5.0 * sff - sf * sf;
+        for ri in 0..15 {
+            let r = 0.1 + 0.06 * ri as f64;
+            for ti in 0..9 {
+                let theta = 0.15 + 0.0875 * ti as f64;
+                let d1 = -2.0 * r * (theta * PI).cos();
+                let d2 = r * r;
+                self.candidates[ri * 9 + ti] = (d1, d2);
+                self.phases[ri * 9 + ti] = std::array::from_fn(|k| all_pass_phase(d1, d2, self.z[k]));
+            }
+        }
+        for k in 0..5 {
+            for c in 0..DP_CANDIDATES {
+                self.by_freq[k][c] = self.phases[c][k];
+            }
+        }
+        self.key = Some(key);
+    }
+
+    /// The grid point whose phases, added to the section's (`base`) and then to the placed
+    /// all-passes' in order, lie nearest a line: the first of equals, none when no error is below
+    /// 1e300. Stores every point's error in `errors` if given.
+    #[cfg(target_arch = "aarch64")]
+    fn search(&self, base: &[f64; 5], placed: &[[f64; 5]], errors: Option<&mut [f64; DP_SLOTS]>) -> Option<usize> {
+        // SAFETY: NEON is part of every aarch64 target.
+        unsafe { neon_search::search(self, base, placed, errors) }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    fn search(&self, base: &[f64; 5], placed: &[[f64; 5]], mut errors: Option<&mut [f64; DP_SLOTS]>) -> Option<usize> {
+        let mut best = None;
+        let mut best_error = 1.0e300;
+        for c in 0..DP_CANDIDATES {
+            let p = std::array::from_fn(|k| placed.iter().fold(base[k] + self.by_freq[k][c], |s, e| s + e[k]));
+            let error = fit_error(p, &self.freqs, self.sf, self.den);
+            if let Some(e) = errors.as_deref_mut() {
+                e[c] = error;
             }
             if error < best_error {
                 best_error = error;
-                out_d1 = d1;
-                out_d2 = d2;
+                best = Some(c);
+            }
+        }
+        best
+    }
+
+    /// Each grid point's distance from a linear phase, its phase added to the section's (`base`)
+    /// and the placed all-passes' in the search's order: section, candidate, placed.
+    #[cfg(test)]
+    fn errors(&self, base: &[f64; 5], placed: &[[f64; 5]], out: &mut [f64; DP_CANDIDATES]) {
+        let mut all = [0.0; DP_SLOTS];
+        self.search(base, placed, Some(&mut all));
+        out.copy_from_slice(&all[..DP_CANDIDATES]);
+    }
+
+    /// Fills `out` with all-pass coefficients (d1, d2) for the section `raw` of a band at
+    /// `frequency`, each fitted with the ones before it in place.
+    pub fn all_passes(&mut self, raw: &Raw, frequency: f32, sr: f64, out: &mut [(f64, f64)]) {
+        self.prepare(frequency, sr);
+        let section = normalize_biquad(raw);
+        let base: [f64; 5] = std::array::from_fn(|k| stage_phase(&section, self.freqs[k], sr));
+        let mut placed = [[0.0; 5]; MAX_STAGES];
+        for (step, o) in out.iter_mut().enumerate().take(MAX_STAGES) {
+            let best = self.search(&base, &placed[..step], None);
+            *o = (0.0, 0.0);
+            placed[step] = match best {
+                Some(c) => {
+                    *o = self.candidates[c];
+                    self.phases[c]
+                }
+                None => std::array::from_fn(|k| all_pass_phase(0.0, 0.0, self.z[k])),
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The search as first written, one grid point and one section at a time: the reference.
+    /// Also returns every grid point's error. Its polar takes cos and sin from separate calls, as
+    /// the plugin's build of it did (unit_phasor).
+    fn reference_all_pass(raw: &Raw, frequency: f32, sr: f64, existing_d1: &[f64], existing_d2: &[f64]) -> ((f64, f64), Vec<f64>) {
+        let section = normalize_biquad(raw);
+        let (mut out_d1, mut out_d2) = (0.0, 0.0);
+        let mut best_error = 1.0e300;
+        let mut errors = Vec::new();
+        let ap_phase = |d1: f64, d2: f64, w: f64| -> f64 {
+            let z = unit_phasor(-w);
+            ((real(d2) + z * d1 + z * z) / (real(1.0) + z * d1 + z * d2 * z)).arg()
+        };
+        for ri in 0..15 {
+            let r = 0.1 + 0.06 * ri as f64;
+            for ti in 0..9 {
+                let theta = 0.15 + 0.0875 * ti as f64;
+                let d1 = -2.0 * r * (theta * PI).cos();
+                let d2 = r * r;
+                let mut phases = [0.0; 5];
+                let mut freqs = [0.0; 5];
+                for k in 0..5 {
+                    let ratio = 0.5 + (2.0 - 0.5) * k as f64 / 4.0;
+                    let f = (frequency as f64 * ratio).clamp(1.0, sr * 0.49);
+                    let w = 2.0 * PI * f / sr;
+                    let mut phase = stage_phase(&section, f, sr) + ap_phase(d1, d2, w);
+                    for (e1, e2) in existing_d1.iter().zip(existing_d2) {
+                        phase += ap_phase(*e1, *e2, w);
+                    }
+                    phases[k] = phase;
+                    freqs[k] = f;
+                }
+                for k in 1..5 {
+                    while phases[k] - phases[k - 1] > PI {
+                        phases[k] -= 2.0 * PI;
+                    }
+                    while phases[k] - phases[k - 1] < -PI {
+                        phases[k] += 2.0 * PI;
+                    }
+                }
+                let (mut sf, mut sp, mut sff, mut sfp) = (0.0, 0.0, 0.0, 0.0);
+                for k in 0..5 {
+                    sf += freqs[k];
+                    sp += phases[k];
+                    sff += freqs[k] * freqs[k];
+                    sfp += freqs[k] * phases[k];
+                }
+                let den = 5.0 * sff - sf * sf;
+                let slope = if den > 1.0e-12 { (5.0 * sfp - sf * sp) / den } else { 0.0 };
+                let intercept = (sp - slope * sf) / 5.0;
+                let mut error = 0.0;
+                for k in 0..5 {
+                    let dd = phases[k] - (slope * freqs[k] + intercept);
+                    error += dd * dd;
+                }
+                errors.push(error);
+                if error < best_error {
+                    best_error = error;
+                    out_d1 = d1;
+                    out_d2 = d2;
+                }
+            }
+        }
+        ((out_d1, out_d2), errors)
+    }
+
+    #[test]
+    fn digital_plus_grid_matches_the_reference_search_bit_for_bit() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut grid = DigitalPlusGrid::default();
+        for case in 0..400 {
+            let sr = [22050.0, 44100.0, 48000.0, 96000.0, 192000.0][case % 5];
+            let ty = FilterType::from_index((next() * FILTER_TYPE_COUNT as f64) as i32);
+            let frequency = clamp_frequency((10.0 * 2000f64.powf(next())) as f32, sr);
+            // Repeated frequencies reuse the grid, as a dynamic band's redesigns do.
+            let gains = if case % 3 == 0 { 4 } else { 1 };
+            for _ in 0..gains {
+                let gain = (next() * 48.0 - 24.0) as f32;
+                let slope = if case % 2 == 0 { encode_slope_norm(next() as f32) } else { [6, 12, 24, 48][case % 4] };
+                let d = design_band_t(ty, frequency, gain, (0.1 + 8.0 * next()) as f32, slope, sr);
+                let mut raws = d.raw[..d.stage_count].to_vec();
+                if case == 7 {
+                    raws.push([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                }
+                for raw in &raws {
+                    let mut got = [(0.0, 0.0); 4];
+                    grid.all_passes(raw, d.frequency, sr, &mut got);
+                    let section = normalize_biquad(raw);
+                    let base: [f64; 5] = std::array::from_fn(|k| stage_phase(&section, grid.freqs[k], sr));
+                    let (mut e1, mut e2, mut placed) = (Vec::new(), Vec::new(), Vec::new());
+                    for g in got {
+                        let (want, want_errors) = reference_all_pass(raw, d.frequency, sr, &e1, &e2);
+                        let mut errors = [0.0; DP_CANDIDATES];
+                        grid.errors(&base, &placed, &mut errors);
+                        assert_eq!(errors.map(f64::to_bits).to_vec(), want_errors.iter().map(|e| e.to_bits()).collect::<Vec<_>>(), "{ty:?} {frequency} Hz at {sr}");
+                        assert_eq!((g.0.to_bits(), g.1.to_bits()), (want.0.to_bits(), want.1.to_bits()), "{ty:?} {frequency} Hz at {sr}");
+                        let c = grid.candidates.iter().position(|&(x, y)| x.to_bits() == want.0.to_bits() && y.to_bits() == want.1.to_bits());
+                        placed.push(c.map(|c| grid.phases[c]).unwrap_or_else(|| std::array::from_fn(|k| all_pass_phase(0.0, 0.0, grid.z[k]))));
+                        e1.push(want.0);
+                        e2.push(want.1);
+                    }
+                }
             }
         }
     }
-    (out_d1, out_d2)
+
+    /// `search` against the section-candidate-placed fold, `fit_error` and the first strictly
+    /// smaller error, one grid point at a time: phases that send the unwrap loops several times
+    /// round either way, signed zeros, NaN points, equal best errors on both vector lanes, grids
+    /// where no point qualifies, and up to three placed all-passes.
+    #[test]
+    fn search_matches_the_scalar_fit_bit_for_bit() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut grid = DigitalPlusGrid::default();
+        for case in 0..3000 {
+            let sr = [44100.0, 48000.0, 96000.0][case % 3];
+            grid.prepare(clamp_frequency((20.0 * 1000f64.powf(next())) as f32, sr), sr);
+            let spread = [0.5, 2.0, 7.0, 20.0][case % 4] * PI;
+            let mut value = |kind: usize| match kind {
+                0 => 0.0,
+                1 => -0.0,
+                _ => (next() - 0.5) * spread,
+            };
+            let kind = case % 5;
+            let base: [f64; 5] = std::array::from_fn(|_| value(kind));
+            let placed: Vec<[f64; 5]> = (0..case % 4).map(|_| std::array::from_fn(|_| value(kind))).collect();
+            for c in 0..DP_CANDIDATES {
+                let line = (next() - 0.5) * 1.0e-3;
+                for k in 0..5 {
+                    grid.by_freq[k][c] = match kind {
+                        // Near a line, then wrapped by whole turns: the loops undo it exactly or not.
+                        0 => line * grid.freqs[k] + 2.0 * PI * ((next() * 7.0) as i32 - 3) as f64,
+                        1 => -0.0,
+                        _ => (next() - 0.5) * spread,
+                    };
+                }
+                if next() < 0.02 {
+                    grid.by_freq[(next() * 5.0) as usize][c] = f64::NAN;
+                }
+            }
+            if case % 7 == 0 {
+                // Equal points on both lanes: the lower index wins.
+                let (a, b) = ((next() * 130.0) as usize, (next() * 130.0) as usize);
+                for row in grid.by_freq.iter_mut() {
+                    row[b] = row[a];
+                    row[a + 3] = row[a];
+                }
+            }
+            if case % 11 == 0 {
+                for row in grid.by_freq.iter_mut() {
+                    row[..DP_CANDIDATES].fill(f64::NAN);
+                }
+            }
+            let (mut want, mut best_error) = (None, 1.0e300);
+            let mut want_errors = [0.0; DP_CANDIDATES];
+            for (c, e) in want_errors.iter_mut().enumerate() {
+                let p = std::array::from_fn(|k| placed.iter().fold(base[k] + grid.by_freq[k][c], |s, e| s + e[k]));
+                *e = fit_error(p, &grid.freqs, grid.sf, grid.den);
+                if *e < best_error {
+                    best_error = *e;
+                    want = Some(c);
+                }
+            }
+            let mut errors = [0.0; DP_SLOTS];
+            assert_eq!(grid.search(&base, &placed, Some(&mut errors)), want, "case {case}");
+            assert_eq!(errors[..DP_CANDIDATES].iter().map(|e| e.to_bits()).collect::<Vec<_>>(), want_errors.map(f64::to_bits).to_vec(), "case {case}");
+            assert_eq!(grid.search(&base, &placed, None), want, "case {case}");
+        }
+    }
 }

@@ -66,6 +66,22 @@ fn to_db(m: f64) -> f32 {
     }
 }
 
+/// A value floating over the curves, on a small translucent pill: `gap` right of `ax` (left of it
+/// when that runs out of room), its top at `top`, and always inside `bounds`. Returns the pill.
+pub fn readout(s: &mut Scene, bounds: R, ax: f32, top: f32, gap: f32, text: &str, size: f32, ink: C) -> R {
+    let p = theme::get();
+    let (w, h) = (gfx::text_width(text, size) + 10.0, size + 6.0);
+    let (left, right) = (bounds.0 + 2.0, bounds.0 + bounds.2 - 2.0);
+    let x = if ax + gap + w <= right { ax + gap } else { ax - gap - w };
+    let x = x.clamp(left, (right - w).max(left));
+    let y = top.clamp(bounds.1 + 2.0, (bounds.1 + bounds.3 - h - 2.0).max(bounds.1 + 2.0));
+    let r = (x, y, w, h);
+    gfx::fill_round(s, r, 3.0, p.popover_bg);
+    gfx::stroke_round(s, r, 3.0, alpha(p.border_subtle, 0.8), 1.0);
+    gfx::text(s, gfx::reduced(r, 5.0, 0.0), text, size, ink, Align::Left);
+    r
+}
+
 /// What the graph asks the editor to do: write parameters (with undo), and the actions that live
 /// outside the graph.
 pub trait Ctx {
@@ -85,8 +101,6 @@ pub trait Ctx {
     fn dyn_gain_db(&self, band: usize) -> f32;
     fn dyn_envelope_db(&self, band: usize) -> f32;
     fn dyn_threshold_db(&self, band: usize) -> f32;
-    fn restriction_notice(&self) -> String;
-    fn monitor_mode(&self) -> i32;
     fn spectrum_source(&self) -> i32;
 }
 
@@ -417,7 +431,7 @@ impl Graph {
                 if f <= MIN_FREQ || f >= MAX_FREQ {
                     continue;
                 }
-                let a = if step == 1 { 0.20 } else if step == 2 || step == 5 { 0.10 } else { 0.045 };
+                let a = if step == 1 { 0.16 } else if step == 2 || step == 5 { 0.07 } else { 0.03 };
                 gfx::vline(s, ox + frequency_to_x(f, w).floor(), oy, oy + h, alpha(grid, a));
             }
             decade *= 10.0;
@@ -430,8 +444,8 @@ impl Graph {
             }
             k += 1;
         }
-        gfx::hline(s, oy + db_to_y(0.0, h).floor(), ox, ox + w, alpha(grid, 0.32));
-        let label = alpha(grid, 0.70);
+        gfx::hline(s, oy + db_to_y(0.0, h).floor(), ox, ox + w, alpha(grid, 0.26));
+        let label = alpha(grid, 0.6);
         for f in [20.0f32, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0] {
             let x = frequency_to_x(f, w);
             let t = if f >= 1000.0 { format!("{}k", (f / 1000.0) as i32) } else { (f as i32).to_string() };
@@ -566,10 +580,10 @@ impl Graph {
                 let r = (ox + r.0, oy + r.1, r.2, r.3);
                 let col = if which == 1 { p.split_trans } else { p.split_tonal };
                 let soloed = solo == which;
-                gfx::fill_round(s, r, r.3 * 0.5, if soloed { col } else { C(0xee121619) });
+                gfx::fill_round(s, r, r.3 * 0.5, if soloed { col } else { p.popover_bg });
                 gfx::stroke_round(s, r, r.3 * 0.5, if soloed { brighter(col, 0.3) } else { alpha(col, 0.55) }, 1.0);
                 gfx::ellipse(s, (r.0 + 8.0, r.1 + r.3 * 0.5 - 3.5, 7.0, 7.0), if soloed { C(0xff0b0f11) } else { col });
-                gfx::text(s, (r.0 + 20.0, r.1, r.2 - 28.0, r.3), if which == 1 { "TRANSIENT" } else { "TONAL" }, 10.0, if soloed { C(0xff0b0f11) } else { col }, Align::Left);
+                gfx::text(s, (r.0 + 20.0, r.1, r.2 - 28.0, r.3), if which == 1 { "TRANSIENT" } else { "TONAL" }, 10.0, if soloed { C(0xff0b0f11) } else { theme::accent_text(col, 0.0) }, Align::Left);
             }
         } else {
             gfx::polyline(s, &response, alpha(p.curve, 0.08), 16.0);
@@ -598,7 +612,8 @@ impl Graph {
             gfx::text(s, (ox + w - 58.0, oy + 46.0, 50.0, 12.0), "PHASE", 10.0, alpha(C(0xffffc46b), 0.9), Align::Right);
         }
 
-        // Nodes.
+        // Nodes. Their readouts (anchor x, top, gap, text, size, ink) are drawn after the last node.
+        let mut later: Vec<(f32, f32, f32, String, f32, C)> = Vec::new();
         for i in 0..NUM_BANDS {
             if !self.visible(i) {
                 continue;
@@ -638,7 +653,7 @@ impl Graph {
                     if hot {
                         let off = if dragged { self.drag_split } else if transient { b.split_trans_db } else { b.split_tail_db };
                         let t = format!("{}{} dB", if transient { "TRANSIENT  " } else { "TONAL  " }, fmt::gain_db(b.gain_db + off));
-                        gfx::text(s, (ox + sp.0 + 13.0, oy + sp.1 - 7.0, 170.0, 14.0), &t, 10.5, brighter(base, 0.2), Align::Left);
+                        later.push((ox + sp.0, oy + sp.1 - 8.0, 13.0, t, 10.5, theme::accent_text(base, 0.2)));
                     }
                 }
             }
@@ -650,18 +665,24 @@ impl Graph {
                 glow += (ctx.dyn_gain_db(i).abs() / 6.0).min(1.2);
             }
             let (cx, cy) = (ox + pos.0, oy + pos.1);
-            for ring in (1..=3).rev() {
-                let e = ring as f32 * (if selected { 3.5 } else { 2.2 }) * (1.0 + glow);
-                gfx::ellipse(s, gfx::circle_r(cx, cy, radius + e), mul_alpha(col, (if selected { 0.20 } else { 0.10 }) * (1.0 + 0.6 * glow) / ring as f32));
+            for ring in (1..=2).rev() {
+                let e = ring as f32 * (if selected { 3.0 } else { 2.2 }) * (1.0 + glow);
+                gfx::ellipse(s, gfx::circle_r(cx, cy, radius + e), mul_alpha(col, (if selected { 0.16 } else { 0.08 }) * (1.0 + 0.6 * glow) / ring as f32));
             }
-            gfx::ellipse(s, gfx::circle_r(cx, cy + 1.5, radius), alpha(C(0xff000000), 0.5));
-            s.fill_ellipse_radial(gfx::rect(gfx::circle_r(cx, cy, radius)), openplugin::dri::goodlookindri::scene::Stops::two(brighter(col, 0.7), theme::darker(col, 0.6)), Point::new(cx - radius * 0.35, cy - radius * 0.45));
-            gfx::stroke_ellipse(s, gfx::circle_r(cx, cy, radius), alpha(C(0xff0b0f11), 0.7), 1.0);
+            gfx::ellipse(s, gfx::circle_r(cx, cy + 1.5, radius), alpha(C(0xff000000), if audible { 0.5 } else { 0.3 }));
+            if audible {
+                s.fill_ellipse_radial(gfx::rect(gfx::circle_r(cx, cy, radius)), openplugin::dri::goodlookindri::scene::Stops::two(brighter(col, 0.7), theme::darker(col, 0.6)), Point::new(cx - radius * 0.35, cy - radius * 0.45));
+                gfx::stroke_ellipse(s, gfx::circle_r(cx, cy, radius), alpha(C(0xff0b0f11), 0.7), 1.0);
+            } else {
+                // Bypassed or soloed out: a hollow ring, so on and off read apart at a glance.
+                gfx::ellipse(s, gfx::circle_r(cx, cy, radius), if dark_ink { p.scope_fill } else { p.graph_background });
+                gfx::stroke_ellipse(s, gfx::circle_r(cx, cy, radius - 0.75), mul_alpha(col, 1.6), 1.5);
+            }
             if selected {
-                gfx::stroke_ellipse(s, gfx::circle_r(cx, cy, radius + 2.5), alpha(ink, 0.95), 1.5);
+                gfx::stroke_ellipse(s, gfx::circle_r(cx, cy, radius + 3.0), alpha(ink, 0.95), 1.25);
             }
             if settings::show_band_numbers() {
-                gfx::text(s, gfx::circle_r(cx, cy, radius), &(i + 1).to_string(), if selected { 10.5 } else { 9.5 }, alpha(C(0xff0b0f11), if audible { 0.95 } else { 0.6 }), Align::Centre);
+                gfx::text(s, gfx::circle_r(cx, cy, radius), &(i + 1).to_string(), if selected { 10.5 } else { 9.5 }, if audible { alpha(C(0xff0b0f11), 0.95) } else { mul_alpha(col, 1.6) }, Align::Centre);
             }
             let badge = Self::badge(b.stereo_mode);
             if !badge.is_empty() {
@@ -676,8 +697,12 @@ impl Graph {
                     gfx::stroke_ellipse(s, (cx - 4.0, y - 4.0, 8.0, 8.0), alpha(col, 0.95), 1.2);
                 }
                 let t = format!("E {:.1}  T {:.1}  R {:.1}  G {:.1}", ctx.dyn_envelope_db(i), ctx.dyn_threshold_db(i), b.dyn_range_db, off);
-                gfx::text(s, (cx + 12.0, cy - 18.0, 188.0, 14.0), &t, 10.0, alpha(ink, 0.88), Align::Left);
+                later.push((cx, cy - 18.0, 14.0, t, 10.0, p.text_bright));
             }
+        }
+        // After every node, so no later node covers a readout.
+        for (x, top, gap, t, size, col) in later {
+            readout(s, self.rect, x, top, gap, &t, size, col);
         }
 
         let floating = settings::floating_controller();
@@ -690,16 +715,16 @@ impl Graph {
                 }
                 let r = self.float_icon(which, pos);
                 let r = (ox + r.0, oy + r.1, r.2, r.3);
-                gfx::ellipse(s, r, alpha(C(0xff151a1d), 0.9));
+                gfx::ellipse(s, r, p.popover_bg);
                 let active = self.float_drag.map(|f| f.0 as i32) == Some(which + 1);
-                gfx::stroke_ellipse(s, r, alpha(theme::band_colour(self.selected), if active { 1.0 } else { 0.8 }), 1.4);
-                gfx::text(s, r, ["Q", "H", "S", "X"][which as usize], 9.0, alpha(C(0xffffffff), 0.9), Align::Centre);
+                gfx::stroke_ellipse(s, r, alpha(theme::band_colour(self.selected), if active { 1.0 } else { 0.7 }), if active { 1.5 } else { 1.2 });
+                gfx::text(s, r, ["Q", "H", "S", "X"][which as usize], 9.0, p.text_bright, Align::Centre);
             }
         }
         if self.grab_preview {
             let (x, y) = (ox + frequency_to_x(self.preview_hz, w), oy + db_to_y(self.preview_db, h));
             gfx::stroke_ellipse(s, (x - 8.0, y - 8.0, 16.0, 16.0), alpha(ink, 0.92), 1.5);
-            gfx::text(s, (x + 10.0, y - 16.0, 190.0, 14.0), &format!("{}  {}", fmt::frequency_with_note(self.preview_hz), fmt::gain_db(self.preview_db)), 11.0, alpha(ink, 0.92), Align::Left);
+            readout(s, self.rect, x, y - 18.0, 10.0, &format!("{}  {}", fmt::frequency_with_note(self.preview_hz), fmt::gain_db(self.preview_db)), 11.0, p.text_bright);
         }
         let info = self.hover_band.or(if settings::show_selected_band_info() { Some(self.selected) } else { None });
         if let Some(ib) = info {
@@ -710,7 +735,7 @@ impl Graph {
                 if rm::uses_gain(b.ty) {
                     t += &format!("  {} dB", fmt::gain_db(b.gain_db));
                 }
-                gfx::text(s, (ox + pos.0 + 12.0, oy + pos.1 + 8.0, 200.0, 14.0), &t, 10.5, alpha(ink, 0.9), Align::Left);
+                readout(s, self.rect, ox + pos.0, oy + pos.1 + 6.0, 12.0, &t, 10.5, p.text_bright);
             }
         }
         if let Some((cx, cy)) = self.cursor {
@@ -718,7 +743,7 @@ impl Graph {
                 gfx::vline(s, ox + cx, oy, oy + h, alpha(ink, 0.22));
                 gfx::hline(s, oy + cy, ox, ox + w, alpha(ink, 0.22));
                 let t = format!("{}  {} dB", fmt::frequency_with_note(x_to_frequency(cx, w)), fmt::gain_db(y_to_db(cy, h)));
-                gfx::text(s, (ox + cx + 10.0, oy + cy - 18.0, 200.0, 14.0), &t, 10.0, alpha(ink, 0.8), Align::Left);
+                readout(s, self.rect, ox + cx, oy + cy - 20.0, 10.0, &t, 10.0, p.text_bright);
             }
         }
         if let (Some((band, DragKind::Center)), true) = (self.dragging, self.drag_gesture) {
@@ -727,11 +752,7 @@ impl Graph {
             if rm::uses_gain(self.bands[band].ty) {
                 t += &format!("  {} dB", fmt::gain_db(self.drag_gain));
             }
-            gfx::text(s, (x + 12.0, y - 24.0, 200.0, 14.0), &t, 11.0, alpha(ink, 0.92), Align::Left);
-        }
-        let notice = ctx.restriction_notice();
-        if !notice.is_empty() && (notice.contains("Linear") || ctx.monitor_mode() != 0) {
-            gfx::text(s, (ox + 38.0, oy + 22.0, w - 76.0, 16.0), &notice, 11.0, alpha(ink, 0.8), Align::Left);
+            readout(s, self.rect, x, y - 26.0, 12.0, &t, 11.0, p.text_bright);
         }
     }
 
@@ -1131,5 +1152,22 @@ pub fn invert_held(flags: i32, m: Modifiers) -> bool {
 
 pub fn monitor_label(mode: i32) -> &'static str {
     ["LR", "L", "R", "M", "S"][mode.clamp(0, 4) as usize]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn readouts_stay_inside_the_graph() {
+        let mut s = Scene::new();
+        let g: R = (100.0, 50.0, 400.0, 300.0);
+        let inside = |r: R| r.0 >= g.0 && r.1 >= g.1 && r.0 + r.2 <= g.0 + g.2 && r.1 + r.3 <= g.1 + g.3;
+        // Room on the right: the pill sits right of its anchor.
+        let r = readout(&mut s, g, 200.0, 100.0, 12.0, "1.00k  +3.0 dB", 10.5, C(0xffffffff));
+        assert!(inside(r) && r.0 >= 212.0, "{r:?}");
+        // At the right edge it flips left of the anchor; below the bottom it is pulled back in.
+        let r = readout(&mut s, g, 495.0, 345.0, 12.0, "18.0k  -6.0 dB", 10.5, C(0xffffffff));
+        assert!(inside(r) && r.0 + r.2 <= 483.0, "{r:?}");
+    }
 }
 

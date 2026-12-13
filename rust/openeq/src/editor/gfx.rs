@@ -1,7 +1,7 @@
 //! Drawing helpers over the GoodLookin DRI scene, in the JUCE editor's terms (rectangles, paths,
 //! justified text).
 
-use super::theme::{alpha, Palette};
+use super::theme::{self, lerp, Palette};
 use goodlookindri_shell::text;
 use openplugin::dri::goodlookindri::color::Color as C;
 use openplugin::dri::goodlookindri::scene::{Point, Rect, Scene};
@@ -79,6 +79,19 @@ pub fn text(s: &mut Scene, r: R, label: &str, size: f32, colour: C, align: Align
     }
 }
 
+/// `text`, drawn smaller (down to `min`) when it does not fit the box at `size`, and left out
+/// where not even its ellipsis fits, so it never leaves the box.
+pub fn fit_text(s: &mut Scene, r: R, label: &str, size: f32, min: f32, colour: C, align: Align) {
+    let w = text::width(label, size);
+    if w <= r.2 + 0.5 {
+        return text(s, r, label, size, colour, align);
+    }
+    let fit = ((size * r.2 / w * 16.0).floor() / 16.0).max(min);
+    if text::width(label, fit).min(text::width("...", fit)) <= r.2 + 0.5 {
+        text(s, r, label, fit, colour, align);
+    }
+}
+
 pub fn fill(s: &mut Scene, r: R, colour: C) {
     s.fill_rect(rect(r), colour, colour, true);
 }
@@ -87,12 +100,16 @@ pub fn fill_round(s: &mut Scene, r: R, radius: f32, colour: C) {
     s.fill_round(rect(r), radius, colour, colour, true);
 }
 
-pub fn gradient_round(s: &mut Scene, r: R, radius: f32, top: C, bottom: C) {
-    s.fill_round(rect(r), radius, top, bottom, true);
-}
-
 pub fn stroke_round(s: &mut Scene, r: R, radius: f32, colour: C, width: f32) {
     s.stroke_round(rect(r), radius, colour, width);
+}
+
+/// A filled round rect with its edge stroked inside its bounds, on whole points so a 1px edge is crisp.
+pub fn plate(s: &mut Scene, r: R, radius: f32, fill: C, edge: C, width: f32) {
+    let (x, y) = (r.0.round(), r.1.round());
+    let r = reduced((x, y, (r.0 + r.2).round() - x, (r.1 + r.3).round() - y), width * 0.5, width * 0.5);
+    fill_round(s, r, radius, fill);
+    stroke_round(s, r, radius, edge, width);
 }
 
 pub fn line(s: &mut Scene, x0: f32, y0: f32, x1: f32, y1: f32, colour: C, width: f32) {
@@ -138,18 +155,14 @@ pub fn fill_under(s: &mut Scene, pts: &[Point], base_y: f32, top: C, bottom: C) 
     s.fill_poly(poly, top, bottom);
 }
 
-/// A key on the top bar or the graph (juce::TextButton in the editor's colours).
+/// A key on the top bar or the graph: a flat plate, edged in the theme's border colour.
 pub fn key(s: &mut Scene, r: R, label: &str, on: bool, back: C, back_on: C, ink: C, ink_on: C) {
-    let r = reduced(r, 0.5, 0.5);
-    gradient_round(s, r, 4.0, if on { back_on } else { super::theme::brighter(back, 0.05) }, if on { super::theme::darker(back_on, 0.1) } else { back });
-    stroke_round(s, r, 4.0, alpha(C(0xff000000), 0.45), 1.0);
-    text(s, r, label, 12.0, if on { ink_on } else { ink }, Align::Centre);
+    let edge = if on { lerp(back_on, ink_on, 0.4) } else { theme::get().border_subtle };
+    plate(s, r, 4.0, if on { back_on } else { back }, edge, 1.0);
+    fit_text(s, reduced(r, 3.0, 0.0), label, 12.0, 9.0, if on { ink_on } else { ink }, Align::Centre);
 }
 
-/// A machined panel (SectionPanel style): plate gradient, edge and hairline highlight.
+/// A card (SectionPanel style): a flat plate in the theme's card colour.
 pub fn panel(s: &mut Scene, p: &Palette, r: R) {
-    gradient_round(s, r, 6.0, p.panel_top, p.panel_bottom);
-    stroke_round(s, r, 6.0, p.panel_edge, 1.0);
-    hline(s, r.1 + 1.0, r.0 + 4.0, r.0 + r.2 - 4.0, C(0x2effffff));
+    plate(s, r, 6.0, p.surface_alt, p.border_subtle, 1.0);
 }
-
