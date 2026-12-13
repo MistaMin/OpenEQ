@@ -26,3 +26,8 @@ openplugin = { git = "https://github.com/MistaMin/OpenPluginSDK", rev = "247999b
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+# The editor tests paint through the headless rasterizer, whose cost is pixels x path points:
+# unoptimised, one frame with a live spectrum takes seconds and tests/editor_ui.rs minutes.
+[profile.dev.package.goodlookindri-shell]
+opt-level = 3
