@@ -187,13 +187,31 @@ fn zero_non_finite(s: &mut [f32]) -> bool {
 
 /// The output meters over one block of `l` and `r` (each in sample order, both in one pass): the
 /// peak hold `state = max(|s|, state * release)` per sample, the block peak and the sum of squares.
-fn output_meter_pass(l: &[f32], r: &[f32], mut state: [f32; 2], release: f32) -> ([f32; 2], [f32; 2], [f64; 2]) {
+fn output_meter_pass(l: &[f32], r: &[f32], state: [f32; 2], release: f32) -> ([f32; 2], [f32; 2], [f64; 2]) {
+    meter_pass::<false>(l, r, (l, r), state, release).0
+}
+
+/// `output_meter_pass`, and with `INPUT` the input meters of `input` (as long as `l`) as
+/// `update_input_meters` takes them, each block peak and in-order sum of squares, in the same
+/// loop: their chains of additions then run beside the output's instead of after them.
+#[allow(clippy::type_complexity)]
+fn meter_pass<const INPUT: bool>(l: &[f32], r: &[f32], input: (&[f32], &[f32]), mut state: [f32; 2], release: f32) -> (([f32; 2], [f32; 2], [f64; 2]), ([f32; 2], [f64; 2])) {
+    debug_assert!(input.0.len() == l.len() && input.1.len() == l.len());
     let (mut block_peak, mut sum) = ([0.0f32; 2], [0.0f64; 2]);
+    let (mut in_peak, mut in_sum) = ([0.0f32; 2], [0.0f64; 2]);
+    let mut meter_input = |a: f32, b: f32| {
+        if INPUT {
+            in_peak = [in_peak[0].max(a.abs()), in_peak[1].max(b.abs())];
+            in_sum[0] += a as f64 * a as f64;
+            in_sum[1] += b as f64 * b as f64;
+        }
+    };
     // Rounding is monotone, so the multiply distributes over max: eight samples fold into
     // max(their own hold from zero, state multiplied by release eight times), which takes the max
     // out of the state's dependency chain and leaves every rounding as it was.
     let ((lc, lt), (rc, rt)) = (l.as_chunks::<8>(), r.as_chunks::<8>());
-    for (a, b) in lc.iter().zip(rc) {
+    let ((xc, xt), (yc, yt)) = (input.0.as_chunks::<8>(), input.1.as_chunks::<8>());
+    for (((a, b), x), y) in lc.iter().zip(rc).zip(xc).zip(yc) {
         let mut hold = [0.0f32; 2];
         for k in 0..8 {
             let m = [a[k].abs(), b[k].abs()];
@@ -201,6 +219,7 @@ fn output_meter_pass(l: &[f32], r: &[f32], mut state: [f32; 2], release: f32) ->
             hold = [m[0].max(hold[0] * release), m[1].max(hold[1] * release)];
             sum[0] += a[k] as f64 * a[k] as f64;
             sum[1] += b[k] as f64 * b[k] as f64;
+            meter_input(x[k], y[k]);
         }
         for c in 0..2 {
             let mut decayed = state[c];
@@ -210,14 +229,15 @@ fn output_meter_pass(l: &[f32], r: &[f32], mut state: [f32; 2], release: f32) ->
             state[c] = hold[c].max(decayed);
         }
     }
-    for (&a, &b) in lt.iter().zip(rt) {
+    for (((&a, &b), &x), &y) in lt.iter().zip(rt).zip(xt).zip(yt) {
         let m = [a.abs(), b.abs()];
         block_peak = [block_peak[0].max(m[0]), block_peak[1].max(m[1])];
         state = [m[0].max(state[0] * release), m[1].max(state[1] * release)];
         sum[0] += a as f64 * a as f64;
         sum[1] += b as f64 * b as f64;
+        meter_input(x, y);
     }
-    (state, block_peak, sum)
+    ((state, block_peak, sum), (in_peak, in_sum))
 }
 
 /// `db_to_gain` of the last level asked for: a settled gain costs no `pow` per block.
@@ -346,6 +366,8 @@ pub struct Engine {
     split_separator: SplitSeparator,
 
     dry_input: Stereo,
+    /// A one-chunk block's input as its meters read it, metered with the output (see `process`).
+    input_copy: Stereo,
     detector_scratch: Stereo,
     audition_capture: Stereo,
     split_trans: Stereo,
@@ -447,6 +469,7 @@ impl Engine {
             held_spectral_amount: 0.0,
             split_separator: SplitSeparator::default(),
             dry_input: Stereo::default(),
+            input_copy: Stereo::default(),
             detector_scratch: Stereo::default(),
             audition_capture: Stereo::default(),
             split_trans: Stereo::default(),
@@ -508,7 +531,7 @@ impl Engine {
         self.prepared = false;
         let n = MAX_CHUNK * 2;
         self.mono_scratch = vec![0.0; n];
-        for s in [&mut self.dry_input, &mut self.detector_scratch, &mut self.audition_capture, &mut self.split_trans, &mut self.split_tonal] {
+        for s in [&mut self.dry_input, &mut self.input_copy, &mut self.detector_scratch, &mut self.audition_capture, &mut self.split_trans, &mut self.split_tonal] {
             *s = Stereo::new(n);
         }
         self.over_main = Stereo::new(2 * MAX_CHUNK);
@@ -879,10 +902,18 @@ impl Engine {
         for ch in io.iter_mut().take(chans) {
             zero_non_finite(&mut ch[..frames]);
         }
+        // A block of one chunk meters its input in the output meters' pass, so the two chains of
+        // additions overlap: the input is kept as the meters read it, before anything changes it.
+        let late_input_meters = frames <= MAX_CHUNK;
+        if late_input_meters {
+            for (c, ch) in io.iter().enumerate().take(chans) {
+                self.input_copy.ch(c)[..frames].copy_from_slice(&ch[..frames]);
+            }
+        }
         let mut offset = 0;
         while offset < frames {
             let count = MAX_CHUNK.min(frames - offset);
-            self.process_host_chunk(values, io, sidechain, offset, count);
+            self.process_host_chunk(values, io, sidechain, offset, count, !late_input_meters);
             offset += count;
         }
         let mut recovered = false;
@@ -896,14 +927,14 @@ impl Engine {
             self.audition_band.reset_state();
             self.shared.nonfinite_recoveries.fetch_add(1, Ordering::Relaxed);
         }
-        self.update_meters(io, frames);
+        self.update_meters(io, frames, late_input_meters);
         self.push_analyzer(true, io, frames);
         // Only the audio thread writes it: no read-modify-write needed.
         let ran = self.shared.last_audio_ms.load(Ordering::Relaxed);
         self.shared.last_audio_ms.store(ran.wrapping_add(1), Ordering::Relaxed);
     }
 
-    fn process_host_chunk(&mut self, v: &[f32], io: &mut [&mut [f32]], sidechain: Option<&[&[f32]]>, off: usize, n: usize) {
+    fn process_host_chunk(&mut self, v: &[f32], io: &mut [&mut [f32]], sidechain: Option<&[&[f32]]>, off: usize, n: usize, meter_input: bool) {
         let chans = self.io_channels;
         let mut chunk: [&mut [f32]; 2] = Default::default();
         {
@@ -914,7 +945,9 @@ impl Engine {
             }
         }
         let main = &mut chunk[..chans];
-        self.update_input_meters(main, n);
+        if meter_input {
+            self.update_input_meters(main, n);
+        }
         self.input_gain_db.set_target(v[g::INPUT_GAIN]);
         if self.input_gain_db.is_smoothing() {
             for i in 0..n {
@@ -1767,6 +1800,10 @@ impl Engine {
             sum[0] += a as f64 * a as f64;
             sum[1] += b as f64 * b as f64;
         }
+        self.store_input_meters(chans, peak, sum, n);
+    }
+
+    fn store_input_meters(&self, chans: usize, peak: [f32; 2], sum: [f64; 2], n: usize) {
         for c in 0..chans {
             self.shared.input_peak[c].store(peak[c]);
             if peak[c] > self.shared.input_max_peak.load() {
@@ -1776,10 +1813,20 @@ impl Engine {
         }
     }
 
-    fn update_meters(&mut self, buf: &[&mut [f32]], n: usize) {
+    /// The output meters; with `input_meters`, also the input meters of `input_copy`.
+    fn update_meters(&mut self, buf: &[&mut [f32]], n: usize, input_meters: bool) {
         let chans = buf.len().min(2);
         let state = [self.shared.meter_peak[0].load(), self.shared.meter_peak[chans - 1].load()];
-        let (state, block_peak, sum) = output_meter_pass(&buf[0][..n], &buf[chans - 1][..n], state, self.meter_release);
+        let (l, r) = (&buf[0][..n], &buf[chans - 1][..n]);
+        let ((state, block_peak, sum), (in_peak, in_sum)) = if input_meters {
+            let input = (&self.input_copy.l[..n], if chans > 1 { &self.input_copy.r[..n] } else { &self.input_copy.l[..n] });
+            meter_pass::<true>(l, r, input, state, self.meter_release)
+        } else {
+            (output_meter_pass(l, r, state, self.meter_release), ([0.0; 2], [0.0; 2]))
+        };
+        if input_meters {
+            self.store_input_meters(chans, in_peak, in_sum, n);
+        }
         for c in 0..chans {
             self.shared.meter_peak[c].store(state[c]);
             self.shared.meter_rms[c].store((sum[c] / n.max(1) as f64).sqrt() as f32);
@@ -2027,6 +2074,18 @@ mod tests {
                     let (ws, wp, wq) = per_sample(x, state[c], release);
                     assert_eq!((s[c].to_bits(), p[c].to_bits(), q[c].to_bits()), (ws.to_bits(), wp.to_bits(), wq.to_bits()), "trial {trial}, ftz {ftz}, channel {c}");
                 }
+                // The input meters taken in the same pass: the output's as above, the input's as
+                // update_input_meters' own loop takes them.
+                let (x, y): (Vec<f32>, Vec<f32>) = (r.iter().rev().copied().collect(), l.iter().map(|v| v * -3.0).collect());
+                let ((s2, p2, q2), (ip, is)) = meter_pass::<true>(&l, &r, (&x, &y), state, release);
+                assert_eq!((s2.map(f32::to_bits), p2.map(f32::to_bits), q2.map(f64::to_bits)), (s.map(f32::to_bits), p.map(f32::to_bits), q.map(f64::to_bits)), "trial {trial}, ftz {ftz}");
+                let (mut wp, mut ws) = ([0.0f32; 2], [0.0f64; 2]);
+                for (&a, &b) in x.iter().zip(&y) {
+                    wp = [wp[0].max(a.abs()), wp[1].max(b.abs())];
+                    ws[0] += a as f64 * a as f64;
+                    ws[1] += b as f64 * b as f64;
+                }
+                assert_eq!((ip.map(f32::to_bits), is.map(f64::to_bits)), (wp.map(f32::to_bits), ws.map(f64::to_bits)), "trial {trial}, ftz {ftz}");
             }
         }
     }
