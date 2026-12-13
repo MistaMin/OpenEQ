@@ -189,6 +189,116 @@ fn snap_bank(mix: Mix, bank: &mut [FloatBiquad; 2]) {
     }
 }
 
+/// One band's detector inputs for a control interval, as `advance` takes them.
+#[derive(Clone, Copy)]
+pub struct Inputs<'a> {
+    pub left: &'a [f32],
+    pub right: &'a [f32],
+    pub mix: Mix,
+    pub rel_left: Option<&'a [f32]>,
+    pub rel_right: Option<&'a [f32]>,
+    pub rel_mix: Mix,
+}
+
+/// Writes `lane` of channels `P` and `P + 1` of a run of lane-major samples with the channels a
+/// bank of `mix` filters: both for Energy, else the mixed one in `P` (`P + 1` stays silent).
+fn fill_lane<const P: usize>(out: &mut [[[f32; 4]; 4]], lane: usize, mix: Mix, l: &[f32], r: &[f32]) {
+    let rows = out.iter_mut().zip(l).zip(r);
+    match mix {
+        Mix::Energy => rows.for_each(|((o, &l), &r)| (o[P][lane], o[P + 1][lane]) = (l, r)),
+        Mix::Left => rows.for_each(|((o, &l), _)| o[P][lane] = l),
+        Mix::Right => rows.for_each(|((o, _), &r)| o[P][lane] = r),
+        Mix::Mid => rows.for_each(|((o, &l), &r)| o[P][lane] = 0.5 * (l + r)),
+        Mix::Side => rows.for_each(|((o, &l), &r)| o[P][lane] = 0.5 * (l - r)),
+    }
+}
+
+/// One detector filter of four bands, a band per lane.
+#[derive(Clone, Copy, Default)]
+struct LaneBiquad {
+    c: [[f32; 4]; 5],
+    s1: [f32; 4],
+    s2: [f32; 4],
+}
+
+impl LaneBiquad {
+    fn load(&mut self, lane: usize, f: &FloatBiquad) {
+        for (c, x) in self.c.iter_mut().zip(f.c) {
+            c[lane] = x;
+        }
+        (self.s1[lane], self.s2[lane]) = (f.s1, f.s2);
+    }
+    fn store(&self, lane: usize, f: &mut FloatBiquad) {
+        (f.s1, f.s2) = (self.s1[lane], self.s2[lane]);
+    }
+    /// `FloatBiquad::tick` in every lane.
+    #[inline(always)]
+    fn tick(&mut self, x: [f32; 4]) -> [f32; 4] {
+        let [b0, b1, b2, a1, a2] = self.c;
+        std::array::from_fn(|l| {
+            let out = x[l] * b0[l] + self.s1[l];
+            self.s1[l] = x[l] * b1[l] - out * a1[l] + self.s2[l];
+            self.s2[l] = x[l] * b2[l] - out * a2[l];
+            out
+        })
+    }
+}
+
+/// The detector loop of `advance` for four bands, a band per lane, so their recurrences share
+/// vector instructions. Every lane runs every filter; a band keeps only what its loop would run.
+#[derive(Default)]
+struct LaneDetector {
+    trigger: [LaneBiquad; 2],
+    relative: [LaneBiquad; 2],
+    envelope: [f32; 4],
+    fast_envelope: [f32; 4],
+    reference: [f32; 4],
+    attack: [f32; 4],
+    release: [f32; 4],
+    fast_attack: [f32; 4],
+    reference_coeff: [f32; 4],
+    /// All ones in the lanes whose trigger mix is Energy, that filter the reference, whose
+    /// reference mix is Energy.
+    energy: [u32; 4],
+    rel_band: [u32; 4],
+    rel_energy: [u32; 4],
+}
+
+/// `if mask { a } else { b }` in each lane, bit for bit.
+#[inline(always)]
+fn select(mask: [u32; 4], a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    std::array::from_fn(|l| f32::from_bits((a[l].to_bits() & mask[l]) | (b[l].to_bits() & !mask[l])))
+}
+
+/// The level of a mix from its two channels (`fill_lane`): Energy's, or the first's magnitude.
+#[inline(always)]
+fn lane_level(energy: [u32; 4], a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    select(energy, std::array::from_fn(|l| (0.5 * (a[l] * a[l] + b[l] * b[l])).sqrt()), a.map(f32::abs))
+}
+
+/// One step of a follower in each lane: coefficient `rise` when the level is above it, else `fall`.
+#[inline(always)]
+fn follow(state: [f32; 4], level: [f32; 4], rise: [f32; 4], fall: [f32; 4]) -> [f32; 4] {
+    std::array::from_fn(|l| {
+        let c = if level[l] > state[l] { rise[l] } else { fall[l] };
+        level[l] + c * (state[l] - level[l])
+    })
+}
+
+impl LaneDetector {
+    /// Each sample holds, lane-major, the trigger channels and the reference channels.
+    fn run(&mut self, samples: &[[[f32; 4]; 4]]) {
+        for x in samples {
+            let level = lane_level(self.energy, self.trigger[0].tick(x[0]), self.trigger[1].tick(x[1]));
+            self.envelope = follow(self.envelope, level, self.attack, self.release);
+            self.fast_envelope = follow(self.fast_envelope, level, self.fast_attack, self.release);
+            let (za, zb) = (self.relative[0].tick(x[2]), self.relative[1].tick(x[3]));
+            let rlv = lane_level(self.rel_energy, select(self.rel_band, za, x[2]), select(self.rel_band, zb, x[3]));
+            self.reference = follow(self.reference, rlv, self.reference_coeff, self.reference_coeff);
+        }
+    }
+}
+
 fn broadband_level(mix: Mix, l: f32, r: f32) -> f32 {
     match mix {
         Mix::Left => l.abs(),
@@ -277,14 +387,15 @@ impl DynamicsEngine {
         (-1.0 / samples).exp()
     }
 
+    /// Attack and release in ms, and the threshold before the automatic one.
+    fn timing(s: &Settings) -> (f32, f32, f32) {
+        if s.automatic { (8.0, 140.0, s.threshold_db) } else { (s.attack_ms, s.release_ms, s.threshold_db) }
+    }
+
     /// Advances the envelope over the span and returns the gain offset at its end.
     #[allow(clippy::too_many_arguments)]
     pub fn advance(&mut self, left: Option<&[f32]>, right: Option<&[f32]>, num_samples: usize, detect_mix: Mix, rel_left: Option<&[f32]>, rel_right: Option<&[f32]>, rel_mix: Mix, s: &Settings) -> f32 {
-        let (mut attack, mut release, mut threshold) = (s.attack_ms, s.release_ms, s.threshold_db);
-        if s.automatic {
-            attack = 8.0;
-            release = 140.0;
-        }
+        let (attack, release, mut threshold) = Self::timing(s);
         let cap = self.capacity;
         let left = match left {
             Some(l) if num_samples > 0 && self.sample_rate > 0.0 && cap > 0 => l,
@@ -333,6 +444,11 @@ impl DynamicsEngine {
         self.filters = bank;
         self.relative_filters = rel_bank;
         (self.envelope, self.fast_envelope, self.reference) = (envelope, fast_envelope, reference);
+        self.finish(threshold, s)
+    }
+
+    /// The end of `advance` after its detector loop: the gain offset from the envelopes.
+    fn finish(&mut self, mut threshold: f32, s: &Settings) -> f32 {
         self.gain_level = self.envelope;
         if s.transient_percent > 0.05 {
             let blend = (s.transient_percent / 100.0).clamp(0.0, 1.0);
@@ -343,6 +459,72 @@ impl DynamicsEngine {
         }
         self.last_threshold_db = threshold;
         self.gain_for(threshold, s)
+    }
+
+    /// `advance` for up to four bands, `engines[i]` for each `(i, inputs, settings)`, writing each
+    /// gain offset to `out`. The bands share the detector loop a band per vector lane, each lane
+    /// doing its band's arithmetic in the same order, so every band gets the bits `advance` gives
+    /// it. Bands the lanes cannot take (spans of unequal length) go through `advance` instead.
+    pub fn advance_lanes(engines: &mut [DynamicsEngine], bands: &[(usize, Inputs<'_>, Settings)], out: &mut [f32]) {
+        let n = bands.first().map_or(0, |b| b.1.left.len());
+        let fits = |(i, x, _): &(usize, Inputs<'_>, Settings)| {
+            let e = &engines[*i];
+            let len_ok = |s: Option<&[f32]>| s.is_none_or(|s| s.len() == n);
+            e.sample_rate > 0.0 && n <= e.capacity && x.left.len() == n && x.right.len() == n && len_ok(x.rel_left) && len_ok(x.rel_right)
+        };
+        if n == 0 || bands.len() > 4 || !bands.iter().all(fits) {
+            for ((i, x, s), o) in bands.iter().zip(out) {
+                *o = engines[*i].advance(Some(x.left), Some(x.right), x.left.len(), x.mix, x.rel_left, x.rel_right, x.rel_mix, s);
+            }
+            return;
+        }
+        let mut d = LaneDetector::default();
+        let mut thresholds = [0.0; 4];
+        for (l, (i, x, s)) in bands.iter().enumerate() {
+            let e = &engines[*i];
+            let (attack, release, threshold) = Self::timing(s);
+            thresholds[l] = threshold;
+            d.attack[l] = e.coeff_for_ms(attack);
+            d.release[l] = e.coeff_for_ms(release);
+            d.fast_attack[l] = e.coeff_for_ms(1.0);
+            d.reference_coeff[l] = e.coeff_for_ms(80.0);
+            for k in 0..2 {
+                d.trigger[k].load(l, &e.filters[k]);
+                d.relative[k].load(l, &e.relative_filters[k]);
+            }
+            (d.envelope[l], d.fast_envelope[l], d.reference[l]) = (e.envelope, e.fast_envelope, e.reference);
+            let mask = |on: bool| if on { u32::MAX } else { 0 };
+            (d.energy[l], d.rel_band[l], d.rel_energy[l]) = (mask(x.mix == Mix::Energy), mask(s.relative_free), mask(x.rel_mix == Mix::Energy));
+        }
+        let mut samples = [[[0.0f32; 4]; 4]; 64];
+        for start in (0..n).step_by(samples.len()) {
+            let len = (n - start).min(samples.len());
+            let span = start..start + len;
+            for (l, (_, x, _)) in bands.iter().enumerate() {
+                let rl = x.rel_left.unwrap_or(x.left);
+                let rr = x.rel_right.unwrap_or(if x.rel_left.is_some() { rl } else { x.right });
+                fill_lane::<0>(&mut samples, l, x.mix, &x.left[span.clone()], &x.right[span.clone()]);
+                fill_lane::<2>(&mut samples, l, x.rel_mix, &rl[span.clone()], &rr[span.clone()]);
+            }
+            d.run(&samples[..len]);
+        }
+        for (l, ((i, x, s), o)) in bands.iter().zip(out).enumerate() {
+            let e = &mut engines[*i];
+            d.trigger[0].store(l, &mut e.filters[0]);
+            if x.mix == Mix::Energy {
+                d.trigger[1].store(l, &mut e.filters[1]);
+            }
+            snap_bank(x.mix, &mut e.filters);
+            if s.relative_free {
+                d.relative[0].store(l, &mut e.relative_filters[0]);
+                if x.rel_mix == Mix::Energy {
+                    d.relative[1].store(l, &mut e.relative_filters[1]);
+                }
+                snap_bank(x.rel_mix, &mut e.relative_filters);
+            }
+            (e.envelope, e.fast_envelope, e.reference) = (d.envelope[l], d.fast_envelope[l], d.reference[l]);
+            *o = e.finish(thresholds[l], s);
+        }
     }
 
     pub fn envelope_db(&self) -> f32 {

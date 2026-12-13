@@ -1,7 +1,7 @@
 //! The audio path (port of Source/PluginProcessor.cpp, processing half). Everything is sized in
 //! `prepare`; `process` does not allocate, lock or block.
 
-use crate::dsp::dynamics::{gain_to_db, DynamicsEngine, Mix, Settings as DynSettings};
+use crate::dsp::dynamics::{gain_to_db, DynamicsEngine, Inputs, Mix, Settings as DynSettings};
 use crate::dsp::eq_band::EqBand;
 use crate::dsp::linear_phase::{CurveRequest, LinearPhaseEngine, Target, kernel_length_for_order};
 use crate::dsp::resonance::{Focus, ResonanceEngine, Settings as ResSettings, MAX_FOCUS};
@@ -1524,9 +1524,8 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn advance_dynamics(&mut self, params: &[BandState; NUM_BANDS], solo: bool, linear: bool, det: &Stereo, seg_off: usize, seg_n: usize, pos: usize, count: usize, gain_offset: &mut [f32; NUM_BANDS], sc: Option<(&[f32], &[f32])>) {
         let sr = self.current_sample_rate;
-        // The mid and side scratch are free until the band chain runs: they hold the delayed detector.
-        let mut scratch_l = std::mem::take(&mut self.mid);
-        let mut scratch_r = std::mem::take(&mut self.side);
+        let mut dynamic = [0; NUM_BANDS];
+        let mut found = 0;
         for i in 0..NUM_BANDS {
             gain_offset[i] = 0.0;
             let b = &params[i];
@@ -1534,102 +1533,116 @@ impl Engine {
                 self.shared.dyn_gain_db[i].store(0.0);
                 continue;
             }
-            let s = &self.smoothers[i];
-            let frequency = if s.log_frequency.is_smoothing() { s.log_frequency.current().exp() } else { rm::clamp_frequency(b.frequency, sr) };
-            let q = if s.log_q.is_smoothing() { s.log_q.current().exp() } else { rm::clamp_q(b.q) };
-            let df = if b.dyn_det_link { frequency } else { rm::clamp_frequency(b.dyn_det_freq, sr) };
-            let dq = if b.dyn_det_link { q } else { rm::clamp_q(b.dyn_det_q) };
-            self.dynamics[i].set_trigger_filter(df as f64, dq as f64);
-            self.dynamics[i].set_relative_filter(rm::clamp_frequency(b.dyn_rel_freq, sr) as f64, rm::clamp_q(b.dyn_rel_q) as f64);
-            let external = b.dyn_source == 5 && sc.is_some();
-            let mut left: &[f32] = &det.l[pos..pos + count];
-            let mut right: &[f32] = &det.r[pos..pos + count];
-            if (self.lookahead_samples > 0 || self.split_delay_samples > 0) && !self.delay_l.is_empty() {
-                let lead = ((b.dyn_lookahead_ms as f64 * 0.001 * sr).round() as i64).clamp(0, self.lookahead_samples as i64) as usize;
-                let extra = self.lookahead_samples - lead + self.split_delay_samples;
-                // read_line for ages oldest..oldest-count+1, one or two copies instead of a division per sample.
-                let read_run = |line: &[f32], out: &mut [f32]| {
-                    let oldest = (seg_n - 1 - pos) + extra;
-                    if line.len() <= oldest {
-                        for (k, o) in out.iter_mut().enumerate() {
-                            *o = Self::read_line(line, self.delay_write, oldest - k);
+            dynamic[found] = i;
+            found += 1;
+        }
+        // Four bands at a time share the detector loop, a band per vector lane.
+        let mut delayed_input = [[[0.0f32; CONTROL_INTERVAL]; 2]; 4];
+        for group in dynamic[..found].chunks(4) {
+            let none = Inputs { left: &[], right: &[], mix: Mix::Energy, rel_left: None, rel_right: None, rel_mix: Mix::Energy };
+            let mut bands = [(0, none, DynSettings::default()); 4];
+            for ((slot, &i), [delayed_l, delayed_r]) in bands.iter_mut().zip(group).zip(delayed_input.iter_mut()) {
+                let b = &params[i];
+                let s = &self.smoothers[i];
+                let frequency = if s.log_frequency.is_smoothing() { s.log_frequency.current().exp() } else { rm::clamp_frequency(b.frequency, sr) };
+                let q = if s.log_q.is_smoothing() { s.log_q.current().exp() } else { rm::clamp_q(b.q) };
+                let df = if b.dyn_det_link { frequency } else { rm::clamp_frequency(b.dyn_det_freq, sr) };
+                let dq = if b.dyn_det_link { q } else { rm::clamp_q(b.dyn_det_q) };
+                self.dynamics[i].set_trigger_filter(df as f64, dq as f64);
+                self.dynamics[i].set_relative_filter(rm::clamp_frequency(b.dyn_rel_freq, sr) as f64, rm::clamp_q(b.dyn_rel_q) as f64);
+                let external = b.dyn_source == 5 && sc.is_some();
+                let mut left: &[f32] = &det.l[pos..pos + count];
+                let mut right: &[f32] = &det.r[pos..pos + count];
+                if (self.lookahead_samples > 0 || self.split_delay_samples > 0) && !self.delay_l.is_empty() {
+                    let lead = ((b.dyn_lookahead_ms as f64 * 0.001 * sr).round() as i64).clamp(0, self.lookahead_samples as i64) as usize;
+                    let extra = self.lookahead_samples - lead + self.split_delay_samples;
+                    // read_line for ages oldest..oldest-count+1, one or two copies instead of a division per sample.
+                    let read_run = |line: &[f32], out: &mut [f32]| {
+                        let oldest = (seg_n - 1 - pos) + extra;
+                        if line.len() <= oldest {
+                            for (k, o) in out.iter_mut().enumerate() {
+                                *o = Self::read_line(line, self.delay_write, oldest - k);
+                            }
+                            return;
                         }
-                        return;
+                        let start = (self.delay_write as i64 - 1 - oldest as i64).rem_euclid(line.len() as i64) as usize;
+                        let first = out.len().min(line.len() - start);
+                        let (head, tail) = out.split_at_mut(first);
+                        head.copy_from_slice(&line[start..start + first]);
+                        tail.copy_from_slice(&line[..tail.len()]);
+                    };
+                    let (from_l, from_r) = if external { (&self.side_delay_l, &self.side_delay_r) } else { (&self.delay_l, &self.delay_r) };
+                    read_run(from_l, &mut delayed_l[..count]);
+                    read_run(from_r, &mut delayed_r[..count]);
+                    left = &delayed_l[..count];
+                    right = &delayed_r[..count];
+                } else if external {
+                    if let Some((l, r)) = sc {
+                        left = &l[seg_off + pos..seg_off + pos + count];
+                        right = &r[seg_off + pos..seg_off + pos + count];
                     }
-                    let start = (self.delay_write as i64 - 1 - oldest as i64).rem_euclid(line.len() as i64) as usize;
-                    let first = out.len().min(line.len() - start);
-                    let (head, tail) = out.split_at_mut(first);
-                    head.copy_from_slice(&line[start..start + first]);
-                    tail.copy_from_slice(&line[..tail.len()]);
-                };
-                let (from_l, from_r) = if external { (&self.side_delay_l, &self.side_delay_r) } else { (&self.delay_l, &self.delay_r) };
-                read_run(from_l, &mut scratch_l[..count]);
-                read_run(from_r, &mut scratch_r[..count]);
-                left = &scratch_l[..count];
-                right = &scratch_r[..count];
-            } else if external {
-                if let Some((l, r)) = sc {
-                    left = &l[seg_off + pos..seg_off + pos + count];
-                    right = &r[seg_off + pos..seg_off + pos + count];
                 }
-            }
-            let mix = if external {
-                Mix::Energy
-            } else {
-                match b.dyn_source {
+                let mix = if external {
+                    Mix::Energy
+                } else {
+                    match b.dyn_source {
+                        1 => Mix::Left,
+                        2 => Mix::Right,
+                        3 => Mix::Mid,
+                        4 => Mix::Side,
+                        _ => match b.stereo_mode {
+                            StereoMode::Left => Mix::Left,
+                            StereoMode::Right => Mix::Right,
+                            StereoMode::Mid => Mix::Mid,
+                            StereoMode::Side => Mix::Side,
+                            _ => Mix::Energy,
+                        },
+                    }
+                };
+                let rel_mix = match b.dyn_rel_source {
                     1 => Mix::Left,
                     2 => Mix::Right,
                     3 => Mix::Mid,
                     4 => Mix::Side,
-                    _ => match b.stereo_mode {
-                        StereoMode::Left => Mix::Left,
-                        StereoMode::Right => Mix::Right,
-                        StereoMode::Mid => Mix::Mid,
-                        StereoMode::Side => Mix::Side,
-                        _ => Mix::Energy,
-                    },
+                    _ => Mix::Energy,
+                };
+                let (rel_left, rel_right) = match (b.dyn_rel_source == 5, sc) {
+                    (true, Some((l, r))) => (Some(&l[seg_off + pos..seg_off + pos + count]), Some(&r[seg_off + pos..seg_off + pos + count])),
+                    _ => (None, None),
+                };
+                let settings = DynSettings {
+                    threshold_db: b.dyn_threshold_db,
+                    knee_db: b.dyn_knee_db,
+                    attack_ms: b.dyn_attack_ms,
+                    release_ms: b.dyn_release_ms,
+                    transient_percent: b.dyn_transient,
+                    automatic: b.dyn_auto,
+                    relative_percent: b.dyn_relative,
+                    relative_free: b.dyn_rel_free,
+                    modern: b.dyn_below_on || b.dyn_above_on,
+                    below_on: b.dyn_below_on,
+                    below_range_db: b.dyn_below_range_db,
+                    below_ratio: b.dyn_below_ratio,
+                    above_on: b.dyn_above_on,
+                    above_range_db: b.dyn_above_range_db,
+                    above_ratio: b.dyn_above_ratio,
+                    action: b.dyn_action,
+                    range_db: b.dyn_range_db,
+                };
+                *slot = (i, Inputs { left, right, mix, rel_left, rel_right, rel_mix }, settings);
+            }
+            let bands = &bands[..group.len()];
+            let mut offsets = [0.0; 4];
+            DynamicsEngine::advance_lanes(&mut self.dynamics, bands, &mut offsets);
+            for (&(i, ..), off_db) in bands.iter().zip(offsets) {
+                self.shared.dyn_threshold_db[i].store(self.dynamics[i].last_threshold_db());
+                self.shared.dyn_envelope_db[i].store(self.dynamics[i].envelope_db());
+                if !linear {
+                    gain_offset[i] = off_db;
+                    self.shared.dyn_gain_db[i].store(off_db);
                 }
-            };
-            let rel_mix = match b.dyn_rel_source {
-                1 => Mix::Left,
-                2 => Mix::Right,
-                3 => Mix::Mid,
-                4 => Mix::Side,
-                _ => Mix::Energy,
-            };
-            let (rl, rr) = match (b.dyn_rel_source == 5, sc) {
-                (true, Some((l, r))) => (Some(&l[seg_off + pos..seg_off + pos + count]), Some(&r[seg_off + pos..seg_off + pos + count])),
-                _ => (None, None),
-            };
-            let settings = DynSettings {
-                threshold_db: b.dyn_threshold_db,
-                knee_db: b.dyn_knee_db,
-                attack_ms: b.dyn_attack_ms,
-                release_ms: b.dyn_release_ms,
-                transient_percent: b.dyn_transient,
-                automatic: b.dyn_auto,
-                relative_percent: b.dyn_relative,
-                relative_free: b.dyn_rel_free,
-                modern: b.dyn_below_on || b.dyn_above_on,
-                below_on: b.dyn_below_on,
-                below_range_db: b.dyn_below_range_db,
-                below_ratio: b.dyn_below_ratio,
-                above_on: b.dyn_above_on,
-                above_range_db: b.dyn_above_range_db,
-                above_ratio: b.dyn_above_ratio,
-                action: b.dyn_action,
-                range_db: b.dyn_range_db,
-            };
-            let off_db = self.dynamics[i].advance(Some(left), Some(right), count, mix, rl, rr, rel_mix, &settings);
-            self.shared.dyn_threshold_db[i].store(self.dynamics[i].last_threshold_db());
-            self.shared.dyn_envelope_db[i].store(self.dynamics[i].envelope_db());
-            if !linear {
-                gain_offset[i] = off_db;
-                self.shared.dyn_gain_db[i].store(off_db);
             }
         }
-        self.mid = scratch_l;
-        self.side = scratch_r;
     }
 
     fn apply_detector_audition(&mut self, buf: &mut [&mut [f32]], off: usize, n: usize, params: &[BandState; NUM_BANDS]) {
