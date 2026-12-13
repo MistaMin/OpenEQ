@@ -125,8 +125,9 @@ pub struct OpenEqEditor {
     inspector_drag: Option<(f32, f32, f32, f32, bool)>,
     pub(super) engine_open: bool,
     pub(super) io_open: bool,
-    #[allow(dead_code)]
     pub(super) band_strip_scroll: f32,
+    /// Wheel travel over the analyzer view key not yet turned into a step.
+    source_wheel: f32,
     keys_visible: bool,
     settings_open: bool,
     settings_scroll: f32,
@@ -189,6 +190,7 @@ impl OpenEqEditor {
             engine_open: false,
             io_open: false,
             band_strip_scroll: 0.0,
+            source_wheel: 0.0,
             keys_visible: false,
             settings_open: false,
             settings_scroll: 0.0,
