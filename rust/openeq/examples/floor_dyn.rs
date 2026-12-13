@@ -16,7 +16,8 @@
 //! With a `golden --bench-out` file it prints each setup's baseline load over its floor: the most
 //! any bit-exact build could gain on that setup if everything but its dynamics cost nothing. It
 //! also times the plugin's own detector (Energy bands, default settings, with each interval's gain
-//! computation) one band at a time and four bands per call.
+//! computation) one band at a time and four bands per call, and counts the samples of an interval
+//! that, moved alone, change the envelope the editor shows: the samples no build may skip.
 
 use openeq::dsp::dynamics::{DynamicsEngine, Inputs, Mix, Settings};
 use std::hint::black_box;
@@ -161,6 +162,26 @@ fn plugin_detector(bands: usize, lanes: bool) -> f64 {
     })
 }
 
+/// Of a 64-sample interval's detector samples, how many change the bits of the envelope the editor
+/// shows at the interval's end when each alone moves by 1e-3.
+fn perturbation() -> usize {
+    let x: Vec<f32> = (0..64).map(|i| 0.3 * noise(i, 7)).collect();
+    let envelope_bits = |x: &[f32]| {
+        let mut e = DynamicsEngine::default();
+        e.prepare(RATE, x.len());
+        e.set_trigger_filter(1000.0, 0.7);
+        e.advance(Some(x), Some(x), x.len(), Mix::Left, None, None, Mix::Left, &Settings::default());
+        e.envelope_db().to_bits()
+    };
+    let base = envelope_bits(&x);
+    let moved = |k: usize| {
+        let mut y = x.clone();
+        y[k] += 1.0e-3;
+        envelope_bits(&y) != base
+    };
+    (0..x.len()).filter(|&k| moved(k)).count()
+}
+
 /// ns per call of `f` over envelope-like levels, calls independent of each other.
 fn libm_ns(f: impl Fn(f32) -> f32) -> f64 {
     let xs: Vec<f32> = (0..1024).map(|i| 1.0e-4 + i as f32 * 7.3e-4).collect();
@@ -187,6 +208,7 @@ fn main() {
             Some((w.first()?.to_string(), w.get(1)?.parse().ok()?, w.get(2)?.parse().ok()?))
         })
         .collect();
+    println!("perturbation: {} of 64 samples, each moved alone by 1e-3, change the envelope the editor shows", perturbation());
     let log10_ns = libm_ns(f32::log10);
     println!("log10f: {log10_ns:.2} ns per call");
     for groups in [1, 2, 3, 8] {
