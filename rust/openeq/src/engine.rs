@@ -179,11 +179,67 @@ fn zero_non_finite(s: &mut [f32]) -> bool {
     for v in s.iter_mut() {
         let fin = v.is_finite();
         found |= !fin;
-        if !fin {
-            *v = 0.0;
-        }
+        // A select, not a branch: the loop vectorizes.
+        *v = if fin { *v } else { 0.0 };
     }
     found
+}
+
+/// The output meters over one block of `l` and `r` (each in sample order, both in one pass): the
+/// peak hold `state = max(|s|, state * release)` per sample, the block peak and the sum of squares.
+fn output_meter_pass(l: &[f32], r: &[f32], mut state: [f32; 2], release: f32) -> ([f32; 2], [f32; 2], [f64; 2]) {
+    let (mut block_peak, mut sum) = ([0.0f32; 2], [0.0f64; 2]);
+    // Rounding is monotone, so the multiply distributes over max: eight samples fold into
+    // max(their own hold from zero, state multiplied by release eight times), which takes the max
+    // out of the state's dependency chain and leaves every rounding as it was.
+    let ((lc, lt), (rc, rt)) = (l.as_chunks::<8>(), r.as_chunks::<8>());
+    for (a, b) in lc.iter().zip(rc) {
+        let mut hold = [0.0f32; 2];
+        for k in 0..8 {
+            let m = [a[k].abs(), b[k].abs()];
+            block_peak = [block_peak[0].max(m[0]), block_peak[1].max(m[1])];
+            hold = [m[0].max(hold[0] * release), m[1].max(hold[1] * release)];
+            sum[0] += a[k] as f64 * a[k] as f64;
+            sum[1] += b[k] as f64 * b[k] as f64;
+        }
+        for c in 0..2 {
+            let mut decayed = state[c];
+            for _ in 0..8 {
+                decayed *= release;
+            }
+            state[c] = hold[c].max(decayed);
+        }
+    }
+    for (&a, &b) in lt.iter().zip(rt) {
+        let m = [a.abs(), b.abs()];
+        block_peak = [block_peak[0].max(m[0]), block_peak[1].max(m[1])];
+        state = [m[0].max(state[0] * release), m[1].max(state[1] * release)];
+        sum[0] += a as f64 * a as f64;
+        sum[1] += b as f64 * b as f64;
+    }
+    (state, block_peak, sum)
+}
+
+/// `db_to_gain` of the last level asked for: a settled gain costs no `pow` per block.
+#[derive(Clone, Copy)]
+struct GainCache {
+    db_bits: u32,
+    gain: f32,
+}
+
+impl Default for GainCache {
+    fn default() -> Self {
+        Self { db_bits: 0.0f32.to_bits(), gain: rm::db_to_gain(0.0) as f32 }
+    }
+}
+
+impl GainCache {
+    fn gain(&mut self, db: f32) -> f32 {
+        if db.to_bits() != self.db_bits {
+            *self = Self { db_bits: db.to_bits(), gain: rm::db_to_gain(db) as f32 };
+        }
+        self.gain
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -345,6 +401,10 @@ pub struct Engine {
     targets_applied: bool,
     /// No band smoother moved since the last segment found them all settled.
     bands_settled: bool,
+    input_gain: GainCache,
+    output_gain: GainCache,
+    /// The output peak meter's per-sample decay at the current rate.
+    meter_release: f32,
 }
 
 impl Engine {
@@ -429,6 +489,9 @@ impl Engine {
             any_dynamic: false,
             targets_applied: false,
             bands_settled: false,
+            input_gain: GainCache::default(),
+            output_gain: GainCache::default(),
+            meter_release: 0.0,
         }
     }
 
@@ -438,6 +501,7 @@ impl Engine {
         self.oversampling = oversample;
         let sr = host_rate * if oversample { 2.0 } else { 1.0 };
         self.current_sample_rate = sr;
+        self.meter_release = 0.1f64.powf(1.0 / (0.35 * sr.max(1.0))) as f32;
         self.prepared = false;
         let n = MAX_CHUNK * 2;
         self.mid = vec![0.0; n];
@@ -835,7 +899,9 @@ impl Engine {
         }
         self.update_meters(io, frames);
         self.push_analyzer(true, io, frames);
-        self.shared.last_audio_ms.fetch_add(1, Ordering::Relaxed);
+        // Only the audio thread writes it: no read-modify-write needed.
+        let ran = self.shared.last_audio_ms.load(Ordering::Relaxed);
+        self.shared.last_audio_ms.store(ran.wrapping_add(1), Ordering::Relaxed);
     }
 
     fn process_host_chunk(&mut self, v: &[f32], io: &mut [&mut [f32]], sidechain: Option<&[&[f32]]>, off: usize, n: usize) {
@@ -859,7 +925,7 @@ impl Engine {
                 }
             }
         } else {
-            let gain = rm::db_to_gain(self.input_gain_db.current()) as f32;
+            let gain = self.input_gain.gain(self.input_gain_db.current());
             if (gain - 1.0).abs() > 1.0e-6 {
                 for ch in main.iter_mut() {
                     for s in ch.iter_mut() {
@@ -1462,7 +1528,7 @@ impl Engine {
                 }
             }
         } else {
-            let gain = rm::db_to_gain(self.output_gain_db.current()) as f32;
+            let gain = self.output_gain.gain(self.output_gain_db.current());
             if (gain - 1.0).abs() > 1.0e-6 {
                 for ch in buf.iter_mut().take(chans) {
                     for s in ch[off..off + n].iter_mut() {
@@ -1723,40 +1789,36 @@ impl Engine {
         }
     }
 
+    /// Both channels in one pass (a mono block measures its one channel twice and stores it once):
+    /// two independent sums, each still added in sample order.
     fn update_input_meters(&mut self, buf: &[&mut [f32]], n: usize) {
-        for (c, ch) in buf.iter().enumerate().take(2) {
-            let mut peak = 0.0f32;
-            let mut sum = 0.0f64;
-            for &s in &ch[..n] {
-                peak = peak.max(s.abs());
-                sum += s as f64 * s as f64;
+        let chans = buf.len().min(2);
+        let (mut peak, mut sum) = ([0.0f32; 2], [0.0f64; 2]);
+        for (&a, &b) in buf[0][..n].iter().zip(&buf[chans - 1][..n]) {
+            peak = [peak[0].max(a.abs()), peak[1].max(b.abs())];
+            sum[0] += a as f64 * a as f64;
+            sum[1] += b as f64 * b as f64;
+        }
+        for c in 0..chans {
+            self.shared.input_peak[c].store(peak[c]);
+            if peak[c] > self.shared.input_max_peak.load() {
+                self.shared.input_max_peak.store(peak[c]);
             }
-            self.shared.input_peak[c].store(peak);
-            if peak > self.shared.input_max_peak.load() {
-                self.shared.input_max_peak.store(peak);
-            }
-            self.shared.input_rms[c].store((sum / n.max(1) as f64).sqrt() as f32);
+            self.shared.input_rms[c].store((sum[c] / n.max(1) as f64).sqrt() as f32);
         }
     }
 
     fn update_meters(&mut self, buf: &[&mut [f32]], n: usize) {
-        let release = 0.1f64.powf(1.0 / (0.35 * self.current_sample_rate.max(1.0))) as f32;
-        for (c, ch) in buf.iter().enumerate().take(2) {
-            let mut state = self.shared.meter_peak[c].load();
-            let mut block_peak = 0.0f32;
-            let mut sum = 0.0f64;
-            for &s in &ch[..n] {
-                let m = s.abs();
-                block_peak = block_peak.max(m);
-                state = m.max(state * release);
-                sum += s as f64 * s as f64;
+        let chans = buf.len().min(2);
+        let state = [self.shared.meter_peak[0].load(), self.shared.meter_peak[chans - 1].load()];
+        let (state, block_peak, sum) = output_meter_pass(&buf[0][..n], &buf[chans - 1][..n], state, self.meter_release);
+        for c in 0..chans {
+            self.shared.meter_peak[c].store(state[c]);
+            self.shared.meter_rms[c].store((sum[c] / n.max(1) as f64).sqrt() as f32);
+            if block_peak[c] > self.shared.meter_max_peak.load() {
+                self.shared.meter_max_peak.store(block_peak[c]);
             }
-            self.shared.meter_peak[c].store(state);
-            self.shared.meter_rms[c].store((sum / n.max(1) as f64).sqrt() as f32);
-            if block_peak > self.shared.meter_max_peak.load() {
-                self.shared.meter_max_peak.store(block_peak);
-            }
-            if block_peak >= 0.999 {
+            if block_peak[c] >= 0.999 {
                 self.shared.meter_clipped.store(true, Ordering::Relaxed);
             }
         }
@@ -1943,3 +2005,55 @@ pub fn env_db(g: f32) -> f32 {
     gain_to_db(g, -100.0)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One channel of the output meters computed sample by sample, as before the fold.
+    fn per_sample(x: &[f32], mut state: f32, release: f32) -> (f32, f32, f64) {
+        let (mut peak, mut sum) = (0.0f32, 0.0f64);
+        for &s in x {
+            let m = s.abs();
+            peak = peak.max(m);
+            state = m.max(state * release);
+            sum += s as f64 * s as f64;
+        }
+        (state, peak, sum)
+    }
+
+    #[test]
+    fn folded_output_meter_is_bit_exact_with_the_per_sample_recurrence() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for ftz in [false, true] {
+            let _guard = ftz.then(openplugin::core::DenormalGuard::new);
+            for trial in 0..20_000 {
+                let release = [0.1f64.powf(1.0 / (0.35 * 48000.0)) as f32, 0.1f64.powf(1.0 / (0.35 * 22050.0)) as f32, 0.5, 0.97][trial % 4];
+                // Audio, silence, signed zeros, subnormals and loud peaks, from states that decay
+                // into the subnormal range.
+                let n = (rnd() % 80) as usize;
+                let mut sample = || match rnd() % 8 {
+                    0 | 1 => 0.0,
+                    2 => -0.0,
+                    3 => f32::from_bits((rnd() % 0x0080_0000) as u32) * if rnd() % 2 == 0 { 1.0 } else { -1.0 },
+                    4 => 4.0e-38 * (rnd() % 1000) as f32 / 1000.0,
+                    5 => 8.0,
+                    _ => (rnd() % 2_000_001) as f32 / 1_000_000.0 - 1.0,
+                };
+                let l: Vec<f32> = (0..n).map(|_| sample()).collect();
+                let r: Vec<f32> = (0..n).map(|_| sample()).collect();
+                let state = [[0.0, 1.0, 3.0e-38, 1.2e-38][trial % 4], f32::from_bits((rnd() % 0x3f80_0000) as u32)];
+                let (s, p, q) = output_meter_pass(&l, &r, state, release);
+                for (c, x) in [&l, &r].into_iter().enumerate() {
+                    let (ws, wp, wq) = per_sample(x, state[c], release);
+                    assert_eq!((s[c].to_bits(), p[c].to_bits(), q[c].to_bits()), (ws.to_bits(), wp.to_bits(), wq.to_bits()), "trial {trial}, ftz {ftz}, channel {c}");
+                }
+            }
+        }
+    }
+}
