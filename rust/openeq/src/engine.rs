@@ -179,11 +179,67 @@ fn zero_non_finite(s: &mut [f32]) -> bool {
     for v in s.iter_mut() {
         let fin = v.is_finite();
         found |= !fin;
-        if !fin {
-            *v = 0.0;
-        }
+        // A select, not a branch: the loop vectorizes.
+        *v = if fin { *v } else { 0.0 };
     }
     found
+}
+
+/// The output meters over one block of `l` and `r` (each in sample order, both in one pass): the
+/// peak hold `state = max(|s|, state * release)` per sample, the block peak and the sum of squares.
+fn output_meter_pass(l: &[f32], r: &[f32], mut state: [f32; 2], release: f32) -> ([f32; 2], [f32; 2], [f64; 2]) {
+    let (mut block_peak, mut sum) = ([0.0f32; 2], [0.0f64; 2]);
+    // Rounding is monotone, so the multiply distributes over max: eight samples fold into
+    // max(their own hold from zero, state multiplied by release eight times), which takes the max
+    // out of the state's dependency chain and leaves every rounding as it was.
+    let ((lc, lt), (rc, rt)) = (l.as_chunks::<8>(), r.as_chunks::<8>());
+    for (a, b) in lc.iter().zip(rc) {
+        let mut hold = [0.0f32; 2];
+        for k in 0..8 {
+            let m = [a[k].abs(), b[k].abs()];
+            block_peak = [block_peak[0].max(m[0]), block_peak[1].max(m[1])];
+            hold = [m[0].max(hold[0] * release), m[1].max(hold[1] * release)];
+            sum[0] += a[k] as f64 * a[k] as f64;
+            sum[1] += b[k] as f64 * b[k] as f64;
+        }
+        for c in 0..2 {
+            let mut decayed = state[c];
+            for _ in 0..8 {
+                decayed *= release;
+            }
+            state[c] = hold[c].max(decayed);
+        }
+    }
+    for (&a, &b) in lt.iter().zip(rt) {
+        let m = [a.abs(), b.abs()];
+        block_peak = [block_peak[0].max(m[0]), block_peak[1].max(m[1])];
+        state = [m[0].max(state[0] * release), m[1].max(state[1] * release)];
+        sum[0] += a as f64 * a as f64;
+        sum[1] += b as f64 * b as f64;
+    }
+    (state, block_peak, sum)
+}
+
+/// `db_to_gain` of the last level asked for: a settled gain costs no `pow` per block.
+#[derive(Clone, Copy)]
+struct GainCache {
+    db_bits: u32,
+    gain: f32,
+}
+
+impl Default for GainCache {
+    fn default() -> Self {
+        Self { db_bits: 0.0f32.to_bits(), gain: rm::db_to_gain(0.0) as f32 }
+    }
+}
+
+impl GainCache {
+    fn gain(&mut self, db: f32) -> f32 {
+        if db.to_bits() != self.db_bits {
+            *self = Self { db_bits: db.to_bits(), gain: rm::db_to_gain(db) as f32 };
+        }
+        self.gain
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -328,7 +384,27 @@ pub struct Engine {
     curve_submit_pending: bool,
     was_fully_bypassed: bool,
     graph_scratch: Box<GraphSnapshot>,
-    params: [BandState; NUM_BANDS],
+    /// Something the graph shows changed since `graph_scratch` was built.
+    graph_dirty: bool,
+    /// `graph_generation` right after this engine's last publish.
+    graph_seen: u64,
+    /// The band state read from the values of serial `params_serial` (taken out while a block runs),
+    /// and what derives from it alone: `solo`, `any_dynamic`.
+    params: Option<Box<[BandState; NUM_BANDS]>>,
+    values_serial: u64,
+    params_serial: Option<u64>,
+    /// This block read new values.
+    fresh: bool,
+    solo: bool,
+    any_dynamic: bool,
+    /// The bands hold `apply_band_targets(params, None, true)` for the current `params`.
+    targets_applied: bool,
+    /// No band smoother moved since the last segment found them all settled.
+    bands_settled: bool,
+    input_gain: GainCache,
+    output_gain: GainCache,
+    /// The output peak meter's per-sample decay at the current rate.
+    meter_release: f32,
 }
 
 impl Engine {
@@ -403,7 +479,19 @@ impl Engine {
             curve_submit_pending: true,
             was_fully_bypassed: false,
             graph_scratch: Box::default(),
-            params: [BandState::default(); NUM_BANDS],
+            graph_dirty: true,
+            graph_seen: 0,
+            params: Some(Box::new([BandState::default(); NUM_BANDS])),
+            values_serial: 0,
+            params_serial: None,
+            fresh: true,
+            solo: false,
+            any_dynamic: false,
+            targets_applied: false,
+            bands_settled: false,
+            input_gain: GainCache::default(),
+            output_gain: GainCache::default(),
+            meter_release: 0.0,
         }
     }
 
@@ -413,6 +501,7 @@ impl Engine {
         self.oversampling = oversample;
         let sr = host_rate * if oversample { 2.0 } else { 1.0 };
         self.current_sample_rate = sr;
+        self.meter_release = 0.1f64.powf(1.0 / (0.35 * sr.max(1.0))) as f32;
         self.prepared = false;
         let n = MAX_CHUNK * 2;
         self.mid = vec![0.0; n];
@@ -463,6 +552,8 @@ impl Engine {
         self.last_curve_request = None;
         self.curve_submit_pending = true;
         self.submit_linear_phase_request(&params, solo, values);
+        self.params_serial = None;
+        self.graph_dirty = true;
         self.publish_applied_graph(&params, solo);
         self.shared.base_sample_rate.store(host_rate as f32);
         self.shared.oversampling.store(oversample, Ordering::Relaxed);
@@ -626,8 +717,9 @@ impl Engine {
                 tail.set_stereo_mode(b.stereo_mode);
                 tail.reset_state();
             }
-            tail.apply_if_changed(b.ty, frequency, gain_db + tail_db, q, b.slope_db);
+            self.graph_dirty |= tail.apply_if_changed(b.ty, frequency, gain_db + tail_db, q, b.slope_db);
         }
+        self.graph_dirty |= changed;
         changed
     }
 
@@ -660,6 +752,8 @@ impl Engine {
         }
         self.tail_was_dry = [true; NUM_BANDS];
         self.split_engaged = false;
+        // Whether the tail bands get designed follows split_engaged.
+        self.targets_applied = false;
         self.split_delay_samples = 0;
         self.shared.split_transient_meter.store(0.0);
         self.shared.split_tonal_meter.store(0.0);
@@ -774,10 +868,12 @@ impl Engine {
     }
 
     /// processBlock: the host block, main channels in `io` (1 or 2), sidechain optional.
-    pub fn process(&mut self, values: &[f32], io: &mut [&mut [f32]], sidechain: Option<&[&[f32]]>, frames: usize) {
+    /// `values_serial` changes whenever `values` did.
+    pub fn process(&mut self, values: &[f32], values_serial: u64, io: &mut [&mut [f32]], sidechain: Option<&[&[f32]]>, frames: usize) {
         if !self.prepared || frames == 0 || io.is_empty() {
             return;
         }
+        self.values_serial = values_serial;
         let frames = io.iter().map(|c| c.len()).fold(frames, usize::min);
         self.io_channels = io.len().min(2);
         let chans = self.io_channels;
@@ -803,7 +899,9 @@ impl Engine {
         }
         self.update_meters(io, frames);
         self.push_analyzer(true, io, frames);
-        self.shared.last_audio_ms.fetch_add(1, Ordering::Relaxed);
+        // Only the audio thread writes it: no read-modify-write needed.
+        let ran = self.shared.last_audio_ms.load(Ordering::Relaxed);
+        self.shared.last_audio_ms.store(ran.wrapping_add(1), Ordering::Relaxed);
     }
 
     fn process_host_chunk(&mut self, v: &[f32], io: &mut [&mut [f32]], sidechain: Option<&[&[f32]]>, off: usize, n: usize) {
@@ -827,7 +925,7 @@ impl Engine {
                 }
             }
         } else {
-            let gain = rm::db_to_gain(self.input_gain_db.current()) as f32;
+            let gain = self.input_gain.gain(self.input_gain_db.current());
             if (gain - 1.0).abs() > 1.0e-6 {
                 for ch in main.iter_mut() {
                     for s in ch.iter_mut() {
@@ -885,16 +983,25 @@ impl Engine {
     }
 
     fn process_core(&mut self, v: &[f32], buf: &mut [&mut [f32]], n: usize, sc: Option<(&[f32], &[f32])>) {
-        let mut params = self.params;
-        read_bands(v, &mut params);
-        self.params = params;
-        let solo = any_solo(&params);
-        self.set_smoother_targets(&params, solo, v);
-        let ultra = v[g::ULTRA_PRECISION] > 0.5;
-        for b in self.bands.iter_mut().chain(self.split_tail_bands.iter_mut()) {
-            b.set_ultra_precision(ultra);
+        let Some(mut params) = self.params.take() else { return };
+        // Everything in this branch is a pure function of the values, or idempotent for them.
+        self.fresh = self.params_serial != Some(self.values_serial);
+        if self.fresh {
+            self.params_serial = Some(self.values_serial);
+            read_bands(v, &mut params);
+            self.solo = any_solo(&params);
+            self.any_dynamic = params.iter().any(|b| b.dynamic && rm::supports_dynamics(b.ty) && is_audible(b, self.solo));
+            self.set_smoother_targets(&params, self.solo, v);
+            let ultra = v[g::ULTRA_PRECISION] > 0.5;
+            for b in self.bands.iter_mut().chain(self.split_tail_bands.iter_mut()) {
+                b.set_ultra_precision(ultra);
+            }
+            self.update_split_flags(&params);
+            self.targets_applied = false;
+            self.bands_settled = false;
+            self.graph_dirty = true;
         }
-        self.update_split_flags(&params);
+        let solo = self.solo;
         let wanted = self.read_latency_config(&params, solo, v);
         let mut latched_now = false;
         let was_primed = self.latency_primed;
@@ -943,9 +1050,11 @@ impl Engine {
                 hold_silent = true;
             }
         }
-        let dplus = v[g::DIGITAL_PLUS] as i32;
-        for b in self.bands.iter_mut().chain(self.split_tail_bands.iter_mut()) {
-            b.set_digital_plus_steps(dplus);
+        if self.fresh {
+            let dplus = v[g::DIGITAL_PLUS] as i32;
+            for b in self.bands.iter_mut().chain(self.split_tail_bands.iter_mut()) {
+                b.set_digital_plus_steps(dplus);
+            }
         }
         self.split_delay_samples = if self.split_engaged { self.split_separator.latency_samples() } else { 0 };
         self.shared.lp_omits_split.store(self.any_split_bands && linear, Ordering::Relaxed);
@@ -961,7 +1070,7 @@ impl Engine {
             self.last_window_parameter = wp;
             self.last_curve_request = None;
         }
-        if self.shared.force_kernel.swap(false, Ordering::Relaxed) {
+        if self.shared.force_kernel.load(Ordering::Relaxed) && self.shared.force_kernel.swap(false, Ordering::Relaxed) {
             self.last_curve_request = None;
             self.curve_submit_pending = true;
         }
@@ -1021,6 +1130,7 @@ impl Engine {
         self.apply_monitor(buf, n);
         self.apply_latency_transition(buf, n);
         self.publish_applied_graph(&params, solo);
+        self.params = Some(params);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1043,7 +1153,11 @@ impl Engine {
             self.side_linear.set_current_and_target(side_db_to_linear(v[g::SIDE_GAIN]));
             self.pan_position.set_current_and_target(pan_to_position(v[g::OUTPUT_PAN]));
             self.bypass_wet.set_current_and_target(0.0);
-            self.apply_band_targets(params, None, true);
+            if !self.targets_applied {
+                self.apply_band_targets(params, None, true);
+                self.targets_applied = true;
+            }
+            self.bands_settled = false;
             self.was_fully_bypassed = true;
             return;
         }
@@ -1061,14 +1175,17 @@ impl Engine {
                 self.dry_input.ch(c)[..n].copy_from_slice(&ch[off..off + n]);
             }
         }
+        let any_dynamic = self.any_dynamic;
         // The detectors read the undelayed input: copy it out before the delay line rewrites the buffer.
         let mut det = std::mem::take(&mut self.detector_scratch);
-        for (c, ch) in buf.iter().enumerate().take(main_ch) {
-            det.ch(c)[..n].copy_from_slice(&ch[off..off + n]);
-        }
-        if main_ch < 2 {
-            let (l, r) = (&det.l, &mut det.r);
-            r[..n].copy_from_slice(&l[..n]);
+        if any_dynamic || needs_delayed_dry {
+            for (c, ch) in buf.iter().enumerate().take(main_ch) {
+                det.ch(c)[..n].copy_from_slice(&ch[off..off + n]);
+            }
+            if main_ch < 2 {
+                let (l, r) = (&det.l, &mut det.r);
+                r[..n].copy_from_slice(&l[..n]);
+            }
         }
         if self.lookahead_samples > 0 && !self.delay_l.is_empty() {
             for (c, ch) in buf.iter().enumerate().take(main_ch) {
@@ -1098,28 +1215,28 @@ impl Engine {
         if self.split_engaged {
             self.separate_split_streams(v, buf, off, n);
         }
-        let any_dynamic = params.iter().any(|b| b.dynamic && rm::supports_dynamics(b.ty) && is_audible(b, solo));
-        for i in 0..NUM_BANDS {
-            self.bands[i].set_pan(params[i].pan);
-            if self.bands[i].stereo_mode() != params[i].stereo_mode {
-                self.bands[i].set_stereo_mode(params[i].stereo_mode);
-                self.bands[i].reset_state();
+        // Pan and placement follow the values; every other path that sets them uses the same ones.
+        if self.fresh {
+            for i in 0..NUM_BANDS {
+                self.bands[i].set_pan(params[i].pan);
+                if self.bands[i].stereo_mode() != params[i].stereo_mode {
+                    self.bands[i].set_stereo_mode(params[i].stereo_mode);
+                    self.bands[i].reset_state();
+                }
             }
         }
-        let modulate = self.smoothers.iter().any(|s| {
-            s.log_frequency.is_smoothing() || s.gain_db.is_smoothing() || s.log_q.is_smoothing() || s.wet_mix.is_smoothing() || s.split_trans_db.is_smoothing() || s.split_tail_db.is_smoothing()
-        });
+        let modulate = !self.bands_settled
+            && self.smoothers.iter().any(|s| {
+                s.log_frequency.is_smoothing() || s.gain_db.is_smoothing() || s.log_q.is_smoothing() || s.wet_mix.is_smoothing() || s.split_trans_db.is_smoothing() || s.split_tail_db.is_smoothing()
+            });
         if !modulate && !any_dynamic {
-            for s in self.smoothers.iter_mut() {
-                let k = n as i32;
-                s.log_frequency.skip(k);
-                s.gain_db.skip(k);
-                s.log_q.skip(k);
-                s.wet_mix.skip(k);
-                s.split_trans_db.skip(k);
-                s.split_tail_db.skip(k);
+            // No smoother moves, so skipping them is a no-op, and the band targets are what the
+            // bands hold unless something designed them since.
+            if !self.targets_applied {
+                self.apply_band_targets(params, None, true);
+                self.targets_applied = true;
             }
-            self.apply_band_targets(params, None, true);
+            self.bands_settled = true;
             let mut mixes = [SliceMix::default(); NUM_BANDS];
             for i in 0..NUM_BANDS {
                 let w = self.smoothers[i].wet_mix.current();
@@ -1127,6 +1244,8 @@ impl Engine {
             }
             self.process_bands(v, buf, off, n, &mixes, linear, 0);
         } else {
+            self.targets_applied = false;
+            self.bands_settled = false;
             let mut pos = 0;
             while pos < n {
                 let count = CONTROL_INTERVAL.min(n - pos);
@@ -1409,7 +1528,7 @@ impl Engine {
                 }
             }
         } else {
-            let gain = rm::db_to_gain(self.output_gain_db.current()) as f32;
+            let gain = self.output_gain.gain(self.output_gain_db.current());
             if (gain - 1.0).abs() > 1.0e-6 {
                 for ch in buf.iter_mut().take(chans) {
                     for s in ch[off..off + n].iter_mut() {
@@ -1670,40 +1789,36 @@ impl Engine {
         }
     }
 
+    /// Both channels in one pass (a mono block measures its one channel twice and stores it once):
+    /// two independent sums, each still added in sample order.
     fn update_input_meters(&mut self, buf: &[&mut [f32]], n: usize) {
-        for (c, ch) in buf.iter().enumerate().take(2) {
-            let mut peak = 0.0f32;
-            let mut sum = 0.0f64;
-            for &s in &ch[..n] {
-                peak = peak.max(s.abs());
-                sum += s as f64 * s as f64;
+        let chans = buf.len().min(2);
+        let (mut peak, mut sum) = ([0.0f32; 2], [0.0f64; 2]);
+        for (&a, &b) in buf[0][..n].iter().zip(&buf[chans - 1][..n]) {
+            peak = [peak[0].max(a.abs()), peak[1].max(b.abs())];
+            sum[0] += a as f64 * a as f64;
+            sum[1] += b as f64 * b as f64;
+        }
+        for c in 0..chans {
+            self.shared.input_peak[c].store(peak[c]);
+            if peak[c] > self.shared.input_max_peak.load() {
+                self.shared.input_max_peak.store(peak[c]);
             }
-            self.shared.input_peak[c].store(peak);
-            if peak > self.shared.input_max_peak.load() {
-                self.shared.input_max_peak.store(peak);
-            }
-            self.shared.input_rms[c].store((sum / n.max(1) as f64).sqrt() as f32);
+            self.shared.input_rms[c].store((sum[c] / n.max(1) as f64).sqrt() as f32);
         }
     }
 
     fn update_meters(&mut self, buf: &[&mut [f32]], n: usize) {
-        let release = 0.1f64.powf(1.0 / (0.35 * self.current_sample_rate.max(1.0))) as f32;
-        for (c, ch) in buf.iter().enumerate().take(2) {
-            let mut state = self.shared.meter_peak[c].load();
-            let mut block_peak = 0.0f32;
-            let mut sum = 0.0f64;
-            for &s in &ch[..n] {
-                let m = s.abs();
-                block_peak = block_peak.max(m);
-                state = m.max(state * release);
-                sum += s as f64 * s as f64;
+        let chans = buf.len().min(2);
+        let state = [self.shared.meter_peak[0].load(), self.shared.meter_peak[chans - 1].load()];
+        let (state, block_peak, sum) = output_meter_pass(&buf[0][..n], &buf[chans - 1][..n], state, self.meter_release);
+        for c in 0..chans {
+            self.shared.meter_peak[c].store(state[c]);
+            self.shared.meter_rms[c].store((sum[c] / n.max(1) as f64).sqrt() as f32);
+            if block_peak[c] > self.shared.meter_max_peak.load() {
+                self.shared.meter_max_peak.store(block_peak[c]);
             }
-            self.shared.meter_peak[c].store(state);
-            self.shared.meter_rms[c].store((sum / n.max(1) as f64).sqrt() as f32);
-            if block_peak > self.shared.meter_max_peak.load() {
-                self.shared.meter_max_peak.store(block_peak);
-            }
-            if block_peak >= 0.999 {
+            if block_peak[c] >= 0.999 {
                 self.shared.meter_clipped.store(true, Ordering::Relaxed);
             }
         }
@@ -1781,6 +1896,13 @@ impl Engine {
     }
 
     fn publish_applied_graph(&mut self, params: &[BandState; NUM_BANDS], solo: bool) {
+        self.shared.lp_designs.store(self.linear_phase.completed_designs(), Ordering::Relaxed);
+        // Unchanged inputs rebuild the same snapshot; republish it only if someone else (the other
+        // engine, the editor's idle graph) published since.
+        if !self.graph_dirty && self.shared.graph_generation.load(Ordering::Acquire) == self.graph_seen {
+            return;
+        }
+        self.graph_dirty = false;
         let snap = &mut self.graph_scratch;
         snap.sample_rate = self.current_sample_rate;
         for i in 0..NUM_BANDS {
@@ -1814,9 +1936,9 @@ impl Engine {
                 d.stage_count = 0;
             }
         }
+        // Count before publishing: an idle graph the editor publishes meanwhile counts after it.
+        self.graph_seen = self.shared.graph_generation.fetch_add(1, Ordering::Release) + 1;
         self.shared.graph.publish(**snap);
-        self.shared.graph_generation.fetch_add(1, Ordering::Release);
-        self.shared.lp_designs.store(self.linear_phase.completed_designs(), Ordering::Relaxed);
     }
 
     pub fn latency(&self) -> usize {
@@ -1881,4 +2003,57 @@ pub fn build_idle_graph(values: &[f32], sample_rate: f64) -> GraphSnapshot {
 /// Envelope readout helper for the editor.
 pub fn env_db(g: f32) -> f32 {
     gain_to_db(g, -100.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One channel of the output meters computed sample by sample, as before the fold.
+    fn per_sample(x: &[f32], mut state: f32, release: f32) -> (f32, f32, f64) {
+        let (mut peak, mut sum) = (0.0f32, 0.0f64);
+        for &s in x {
+            let m = s.abs();
+            peak = peak.max(m);
+            state = m.max(state * release);
+            sum += s as f64 * s as f64;
+        }
+        (state, peak, sum)
+    }
+
+    #[test]
+    fn folded_output_meter_is_bit_exact_with_the_per_sample_recurrence() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for ftz in [false, true] {
+            let _guard = ftz.then(openplugin::core::DenormalGuard::new);
+            for trial in 0..20_000 {
+                let release = [0.1f64.powf(1.0 / (0.35 * 48000.0)) as f32, 0.1f64.powf(1.0 / (0.35 * 22050.0)) as f32, 0.5, 0.97][trial % 4];
+                // Audio, silence, signed zeros, subnormals and loud peaks, from states that decay
+                // into the subnormal range.
+                let n = (rnd() % 80) as usize;
+                let mut sample = || match rnd() % 8 {
+                    0 | 1 => 0.0,
+                    2 => -0.0,
+                    3 => f32::from_bits((rnd() % 0x0080_0000) as u32) * if rnd() % 2 == 0 { 1.0 } else { -1.0 },
+                    4 => 4.0e-38 * (rnd() % 1000) as f32 / 1000.0,
+                    5 => 8.0,
+                    _ => (rnd() % 2_000_001) as f32 / 1_000_000.0 - 1.0,
+                };
+                let l: Vec<f32> = (0..n).map(|_| sample()).collect();
+                let r: Vec<f32> = (0..n).map(|_| sample()).collect();
+                let state = [[0.0, 1.0, 3.0e-38, 1.2e-38][trial % 4], f32::from_bits((rnd() % 0x3f80_0000) as u32)];
+                let (s, p, q) = output_meter_pass(&l, &r, state, release);
+                for (c, x) in [&l, &r].into_iter().enumerate() {
+                    let (ws, wp, wq) = per_sample(x, state[c], release);
+                    assert_eq!((s[c].to_bits(), p[c].to_bits(), q[c].to_bits()), (ws.to_bits(), wp.to_bits(), wq.to_bits()), "trial {trial}, ftz {ftz}, channel {c}");
+                }
+            }
+        }
+    }
 }

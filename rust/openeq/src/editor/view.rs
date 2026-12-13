@@ -88,7 +88,7 @@ impl OpenEqEditor {
         let ran = sh.graph_generation.load(Ordering::Acquire) > 0 && sh.last_audio_ms.load(Ordering::Relaxed) > 0;
         if !ran {
             let sr = sh.base_sample_rate.load() as f64;
-            sh.graph.publish(build_idle_graph(&self.values, if sr > 0.0 { sr } else { 44100.0 }));
+            sh.publish_idle_graph(build_idle_graph(&self.values, if sr > 0.0 { sr } else { 44100.0 }));
         }
     }
 

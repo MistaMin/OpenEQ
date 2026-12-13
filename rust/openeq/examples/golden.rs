@@ -436,6 +436,9 @@ fn scenarios() -> Vec<Scenario> {
     s.setup.extend(globals);
     s.setup.push((g::ULTRA_PRECISION, 1.0));
     v.push(s);
+
+    // Every band off: the fixed cost of a block (sanitizing, meters, analyzers, hand-off).
+    v.push(sc("idle/48k/64/st+sc2", a48, 2, 2, fixed(64, 1.0, a48), only(&[])));
     v
 }
 

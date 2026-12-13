@@ -45,6 +45,8 @@ static LAYOUTS: [IoConfig; 4] = [
 
 pub struct OpenEQ {
     values: Vec<f32>,
+    /// Bumped on every write to `values`, so the engine re-reads them only after a change.
+    values_serial: u64,
     shared: Arc<Shared>,
     engine: Box<Engine>,
     /// The engine for the other 2x-oversampling setting, prepared with `engine`, so a switch is a
@@ -65,6 +67,7 @@ impl Default for OpenEQ {
         registry::add(id, &shared);
         let mut p = Self {
             values: controller::default_values(),
+            values_serial: 0,
             engine: Box::new(Engine::new(shared.clone(), spectral)),
             spare: Box::new(Engine::new(shared.clone(), ResonanceEngine::with_display(shared.reduction.clone()))),
             notifier: None,
@@ -108,6 +111,7 @@ impl OpenEQ {
         let mut next = self.values.clone();
         let Some(extras) = state::load(data, &mut next) else { return false };
         self.values = next;
+        self.values_serial = self.values_serial.wrapping_add(1);
         {
             let mut c = self.shared.controller();
             c.ab_slot = extras.ab_slot;
@@ -132,15 +136,17 @@ impl OpenEQ {
         }
         let v = controller::snap(index, value);
         self.values[index] = v;
+        self.values_serial = self.values_serial.wrapping_add(1);
         self.shared.values[index].store(v);
         true
     }
 
     fn drain_mailbox(&mut self) {
         let mb = &self.shared.mailbox;
-        if !mb.pending.swap(false, Ordering::AcqRel) {
+        if !mb.pending.load(Ordering::Acquire) || !mb.pending.swap(false, Ordering::AcqRel) {
             return;
         }
+        self.values_serial = self.values_serial.wrapping_add(1);
         for i in 0..PARAM_COUNT {
             if mb.flags[i].swap(false, Ordering::AcqRel) {
                 let v = controller::snap(i, mb.values[i].load());
@@ -279,7 +285,7 @@ impl Plugin for OpenEQ {
         }
         let chans = io.len().min(2);
         let sc = sidechain.filter(|s| !s.is_empty());
-        self.engine.process(&self.values, &mut io[..chans], sc, frames);
+        self.engine.process(&self.values, self.values_serial, &mut io[..chans], sc, frames);
     }
 
     fn latency(&self) -> usize {
