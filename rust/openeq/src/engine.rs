@@ -2,7 +2,7 @@
 //! `prepare`; `process` does not allocate, lock or block.
 
 use crate::dsp::dynamics::{gain_to_db, DynamicsEngine, Inputs, Mix, Settings as DynSettings};
-use crate::dsp::eq_band::{EqBand, Link};
+use crate::dsp::eq_band::{ChainIo, EqBand, Link};
 use crate::dsp::linear_phase::{CurveRequest, LinearPhaseEngine, Target, kernel_length_for_order};
 use crate::dsp::resonance::{Focus, ResonanceEngine, Settings as ResSettings, MAX_FOCUS};
 use crate::dsp::response_model::{self as rm, DesignedBand, FilterType, GraphSnapshot, StereoMode, GRAPH_BAND_COUNT};
@@ -1400,32 +1400,39 @@ impl Engine {
         }
     }
 
-    fn run_band_chain(chain: &mut [EqBand], was_dry: &mut [bool; NUM_BANDS], left: &mut [f32], right: Option<&mut [f32]>, mixes: &[SliceMix; NUM_BANDS]) {
+    /// The bands of one chain, or of the split's two paths side by side, over their channels.
+    #[allow(clippy::type_complexity)]
+    fn run_band_chain(chains: [Option<(&mut [EqBand], &mut [bool; NUM_BANDS], &mut [f32], Option<&mut [f32]>)>; 2], mixes: &[SliceMix; NUM_BANDS]) {
         let ramp = |s: f32, e: f32| (!(s >= 1.0 - 1.0e-6 && e >= 1.0 - 1.0e-6)).then_some((s, e));
-        let mut links = [Link { band: 0, mode: StereoMode::Left, ramp: [None; 2] }; NUM_BANDS];
-        let mut count = 0;
-        for i in 0..NUM_BANDS {
-            let (s, e) = (mixes[i].start, mixes[i].end);
-            if s <= 1.0e-6 && e <= 1.0e-6 {
-                was_dry[i] = true;
-                continue;
+        let mut links = [[Link { band: 0, mode: StereoMode::Left, ramp: [None; 2] }; NUM_BANDS]; 2];
+        let mut io = [None, None];
+        for ((c, links), io) in chains.into_iter().zip(&mut links).zip(&mut io) {
+            let Some((chain, was_dry, left, right)) = c else { continue };
+            let mut count = 0;
+            for i in 0..NUM_BANDS {
+                let (s, e) = (mixes[i].start, mixes[i].end);
+                if s <= 1.0e-6 && e <= 1.0e-6 {
+                    was_dry[i] = true;
+                    continue;
+                }
+                let band = &mut chain[i];
+                if was_dry[i] {
+                    band.reset_state();
+                }
+                was_dry[i] = false;
+                let mode = if right.is_some() { band.stereo_mode() } else { StereoMode::Left };
+                let ramps = if matches!(mode, StereoMode::Stereo | StereoMode::MidSide) {
+                    let (wa, wb) = rm::pan_weights(band.pan());
+                    [ramp(s * wa as f32, e * wa as f32), ramp(s * wb as f32, e * wb as f32)]
+                } else {
+                    [ramp(s, e), None]
+                };
+                links[count] = Link { band: i, mode, ramp: ramps };
+                count += 1;
             }
-            let band = &mut chain[i];
-            if was_dry[i] {
-                band.reset_state();
-            }
-            was_dry[i] = false;
-            let mode = if right.is_some() { band.stereo_mode() } else { StereoMode::Left };
-            let ramps = if matches!(mode, StereoMode::Stereo | StereoMode::MidSide) {
-                let (wa, wb) = rm::pan_weights(band.pan());
-                [ramp(s * wa as f32, e * wa as f32), ramp(s * wb as f32, e * wb as f32)]
-            } else {
-                [ramp(s, e), None]
-            };
-            links[count] = Link { band: i, mode, ramp: ramps };
-            count += 1;
+            *io = Some(ChainIo { bands: chain, links: &links[..count], left, right });
         }
-        EqBand::process_chain(chain, &links[..count], left, right);
+        EqBand::process_chains(io);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1440,18 +1447,16 @@ impl Engine {
         if !self.split_engaged {
             let (a, b) = buf.split_at_mut(1);
             let right = if chans > 1 { Some(&mut b[0][off..off + n]) } else { None };
-            Self::run_band_chain(&mut self.bands, &mut self.band_was_dry, &mut a[0][off..off + n], right, mixes);
+            Self::run_band_chain([Some((&mut self.bands, &mut self.band_was_dry, &mut a[0][off..off + n], right)), None], mixes);
             return;
         }
         {
-            let Stereo { l, r } = &mut self.split_trans;
-            let right = if chans > 1 { Some(&mut r[seg_pos..seg_pos + n]) } else { None };
-            Self::run_band_chain(&mut self.bands, &mut self.band_was_dry, &mut l[seg_pos..seg_pos + n], right, mixes);
-        }
-        {
-            let Stereo { l, r } = &mut self.split_tonal;
-            let right = if chans > 1 { Some(&mut r[seg_pos..seg_pos + n]) } else { None };
-            Self::run_band_chain(&mut self.split_tail_bands, &mut self.tail_was_dry, &mut l[seg_pos..seg_pos + n], right, mixes);
+            let (Stereo { l: tl, r: tr }, Stereo { l: sl, r: sr }) = (&mut self.split_trans, &mut self.split_tonal);
+            let span = seg_pos..seg_pos + n;
+            let (tr, sr) = if chans > 1 { (Some(&mut tr[span.clone()]), Some(&mut sr[span.clone()])) } else { (None, None) };
+            let trans = (&mut self.bands[..], &mut self.band_was_dry, &mut tl[span.clone()], tr);
+            let tonal = (&mut self.split_tail_bands[..], &mut self.tail_was_dry, &mut sl[span], sr);
+            Self::run_band_chain([Some(trans), Some(tonal)], mixes);
         }
         let solo_mode = v[g::SPLIT_SOLO] as i32;
         let tg = if solo_mode == 2 { 0.0 } else { 1.0 };
