@@ -132,6 +132,9 @@ struct Shared {
     audio_reading: AtomicI32,
     completed: AtomicU64,
     published_target: AtomicI32,
+    /// Test hook (examples/golden.rs): while set, the worker leaves requests for later.
+    hold: AtomicBool,
+    handled: AtomicU64,
 }
 
 // SAFETY: a kernel slot is written only by the worker (or by prepare while no audio runs and the
@@ -188,6 +191,8 @@ impl LinearPhaseEngine {
             audio_reading: AtomicI32::new(-1),
             completed: AtomicU64::new(0),
             published_target: AtomicI32::new(0),
+            hold: AtomicBool::new(false),
+            handled: AtomicU64::new(0),
         });
         let s = shared.clone();
         let worker = std::thread::Builder::new().name("OpenEQ IR Builder".into()).spawn(move || run(s)).ok();
@@ -291,6 +296,18 @@ impl LinearPhaseEngine {
 
     pub fn completed_designs(&self) -> u64 {
         self.shared.completed.load(Ordering::Acquire)
+    }
+
+    /// Test hook: hold the worker, so a kernel lands only between the blocks of a deterministic run.
+    #[doc(hidden)]
+    pub fn hold_designs(&self, hold: bool) {
+        self.shared.hold.store(hold, Ordering::Release);
+    }
+
+    /// Test hook: every submitted request has been designed.
+    #[doc(hidden)]
+    pub fn designs_settled(&self) -> bool {
+        self.shared.handled.load(Ordering::Acquire) == self.shared.request_seq.load(Ordering::Acquire)
     }
 
     /// Audio thread. Never waits, never allocates.
@@ -462,7 +479,7 @@ fn run(shared: Arc<Shared>) {
     while !shared.exit.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(2));
         let seq = shared.request_seq.load(Ordering::Acquire);
-        if seq == handled || !shared.prepared.load(Ordering::Acquire) {
+        if seq == handled || !shared.prepared.load(Ordering::Acquire) || shared.hold.load(Ordering::Acquire) {
             continue;
         }
         let request = shared.request.read();
@@ -488,6 +505,7 @@ fn run(shared: Arc<Shared>) {
         shared.published_slot.store(slot as i32, Ordering::Release);
         shared.completed.fetch_add(1, Ordering::Release);
         handled = seq;
+        shared.handled.store(seq, Ordering::Release);
     }
 }
 

@@ -1822,6 +1822,16 @@ impl Engine {
     pub fn latency(&self) -> usize {
         self.reported_latency_base
     }
+
+    #[doc(hidden)]
+    pub fn hold_kernel_designs(&self, hold: bool) {
+        self.linear_phase.hold_designs(hold);
+    }
+
+    #[doc(hidden)]
+    pub fn kernel_designs_settled(&self) -> bool {
+        self.linear_phase.designs_settled()
+    }
 }
 
 /// buildIdleGraph: the graph from parameters alone, for when the audio is not running.

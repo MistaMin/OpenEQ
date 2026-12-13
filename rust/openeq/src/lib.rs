@@ -155,6 +155,19 @@ impl OpenEQ {
         self.engine.relatch(&self.values);
     }
 
+    /// Test hook (examples/golden.rs): hold both engines' kernel workers, so linear-phase designs
+    /// land only between blocks and a run does not depend on thread timing.
+    #[doc(hidden)]
+    pub fn hold_kernel_designs(&self, hold: bool) {
+        self.engine.hold_kernel_designs(hold);
+        self.spare.hold_kernel_designs(hold);
+    }
+
+    #[doc(hidden)]
+    pub fn kernel_designs_settled(&self) -> bool {
+        self.engine.kernel_designs_settled() && self.spare.kernel_designs_settled()
+    }
+
     /// Both engines at the current rate, `engine` for the wanted oversampling. Allocates.
     fn prepare_engines(&mut self) {
         let os = self.engine.wanted_oversampling(&self.values);
