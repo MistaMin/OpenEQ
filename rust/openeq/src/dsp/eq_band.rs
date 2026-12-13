@@ -65,6 +65,9 @@ pub struct EqBand {
     coefficients_ready: bool,
     sample_rate: f64,
     digital_plus_steps: i32,
+    /// Every input of the installed design. The check above compares the designed q and frequency,
+    /// which several types change, so it misses for them on every call: repeated inputs end here.
+    design_key: Option<(FilterType, u32, u32, u32, i32, i32, u64)>,
 }
 
 impl Default for EqBand {
@@ -88,6 +91,7 @@ impl Default for EqBand {
             coefficients_ready: false,
             sample_rate: 44100.0,
             digital_plus_steps: 0,
+            design_key: None,
         }
     }
 }
@@ -129,6 +133,12 @@ impl EqBand {
         {
             return false;
         }
+        // Same inputs, same stages and stage count: no topology change, so no state reset to repeat.
+        let key = (ty, frequency.to_bits(), gain_db.to_bits(), q.to_bits(), slope_db, self.digital_plus_steps, self.sample_rate.to_bits());
+        if self.coefficients_ready && self.design_key == Some(key) {
+            return false;
+        }
+        self.design_key = Some(key);
         let mut designed = rm::design_band_t(ty, frequency, gain_db, q, slope_db, self.sample_rate);
         let mut to_write = designed.stage_count.clamp(1, MAX_STAGES);
 
