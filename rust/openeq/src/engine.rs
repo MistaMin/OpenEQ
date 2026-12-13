@@ -328,7 +328,23 @@ pub struct Engine {
     curve_submit_pending: bool,
     was_fully_bypassed: bool,
     graph_scratch: Box<GraphSnapshot>,
-    params: [BandState; NUM_BANDS],
+    /// Something the graph shows changed since `graph_scratch` was built.
+    graph_dirty: bool,
+    /// `graph_generation` right after this engine's last publish.
+    graph_seen: u64,
+    /// The band state read from the values of serial `params_serial` (taken out while a block runs),
+    /// and what derives from it alone: `solo`, `any_dynamic`.
+    params: Option<Box<[BandState; NUM_BANDS]>>,
+    values_serial: u64,
+    params_serial: Option<u64>,
+    /// This block read new values.
+    fresh: bool,
+    solo: bool,
+    any_dynamic: bool,
+    /// The bands hold `apply_band_targets(params, None, true)` for the current `params`.
+    targets_applied: bool,
+    /// No band smoother moved since the last segment found them all settled.
+    bands_settled: bool,
 }
 
 impl Engine {
@@ -403,7 +419,16 @@ impl Engine {
             curve_submit_pending: true,
             was_fully_bypassed: false,
             graph_scratch: Box::default(),
-            params: [BandState::default(); NUM_BANDS],
+            graph_dirty: true,
+            graph_seen: 0,
+            params: Some(Box::new([BandState::default(); NUM_BANDS])),
+            values_serial: 0,
+            params_serial: None,
+            fresh: true,
+            solo: false,
+            any_dynamic: false,
+            targets_applied: false,
+            bands_settled: false,
         }
     }
 
@@ -463,6 +488,8 @@ impl Engine {
         self.last_curve_request = None;
         self.curve_submit_pending = true;
         self.submit_linear_phase_request(&params, solo, values);
+        self.params_serial = None;
+        self.graph_dirty = true;
         self.publish_applied_graph(&params, solo);
         self.shared.base_sample_rate.store(host_rate as f32);
         self.shared.oversampling.store(oversample, Ordering::Relaxed);
@@ -626,8 +653,9 @@ impl Engine {
                 tail.set_stereo_mode(b.stereo_mode);
                 tail.reset_state();
             }
-            tail.apply_if_changed(b.ty, frequency, gain_db + tail_db, q, b.slope_db);
+            self.graph_dirty |= tail.apply_if_changed(b.ty, frequency, gain_db + tail_db, q, b.slope_db);
         }
+        self.graph_dirty |= changed;
         changed
     }
 
@@ -660,6 +688,8 @@ impl Engine {
         }
         self.tail_was_dry = [true; NUM_BANDS];
         self.split_engaged = false;
+        // Whether the tail bands get designed follows split_engaged.
+        self.targets_applied = false;
         self.split_delay_samples = 0;
         self.shared.split_transient_meter.store(0.0);
         self.shared.split_tonal_meter.store(0.0);
@@ -774,10 +804,12 @@ impl Engine {
     }
 
     /// processBlock: the host block, main channels in `io` (1 or 2), sidechain optional.
-    pub fn process(&mut self, values: &[f32], io: &mut [&mut [f32]], sidechain: Option<&[&[f32]]>, frames: usize) {
+    /// `values_serial` changes whenever `values` did.
+    pub fn process(&mut self, values: &[f32], values_serial: u64, io: &mut [&mut [f32]], sidechain: Option<&[&[f32]]>, frames: usize) {
         if !self.prepared || frames == 0 || io.is_empty() {
             return;
         }
+        self.values_serial = values_serial;
         let frames = io.iter().map(|c| c.len()).fold(frames, usize::min);
         self.io_channels = io.len().min(2);
         let chans = self.io_channels;
@@ -885,16 +917,25 @@ impl Engine {
     }
 
     fn process_core(&mut self, v: &[f32], buf: &mut [&mut [f32]], n: usize, sc: Option<(&[f32], &[f32])>) {
-        let mut params = self.params;
-        read_bands(v, &mut params);
-        self.params = params;
-        let solo = any_solo(&params);
-        self.set_smoother_targets(&params, solo, v);
-        let ultra = v[g::ULTRA_PRECISION] > 0.5;
-        for b in self.bands.iter_mut().chain(self.split_tail_bands.iter_mut()) {
-            b.set_ultra_precision(ultra);
+        let Some(mut params) = self.params.take() else { return };
+        // Everything in this branch is a pure function of the values, or idempotent for them.
+        self.fresh = self.params_serial != Some(self.values_serial);
+        if self.fresh {
+            self.params_serial = Some(self.values_serial);
+            read_bands(v, &mut params);
+            self.solo = any_solo(&params);
+            self.any_dynamic = params.iter().any(|b| b.dynamic && rm::supports_dynamics(b.ty) && is_audible(b, self.solo));
+            self.set_smoother_targets(&params, self.solo, v);
+            let ultra = v[g::ULTRA_PRECISION] > 0.5;
+            for b in self.bands.iter_mut().chain(self.split_tail_bands.iter_mut()) {
+                b.set_ultra_precision(ultra);
+            }
+            self.update_split_flags(&params);
+            self.targets_applied = false;
+            self.bands_settled = false;
+            self.graph_dirty = true;
         }
-        self.update_split_flags(&params);
+        let solo = self.solo;
         let wanted = self.read_latency_config(&params, solo, v);
         let mut latched_now = false;
         let was_primed = self.latency_primed;
@@ -943,9 +984,11 @@ impl Engine {
                 hold_silent = true;
             }
         }
-        let dplus = v[g::DIGITAL_PLUS] as i32;
-        for b in self.bands.iter_mut().chain(self.split_tail_bands.iter_mut()) {
-            b.set_digital_plus_steps(dplus);
+        if self.fresh {
+            let dplus = v[g::DIGITAL_PLUS] as i32;
+            for b in self.bands.iter_mut().chain(self.split_tail_bands.iter_mut()) {
+                b.set_digital_plus_steps(dplus);
+            }
         }
         self.split_delay_samples = if self.split_engaged { self.split_separator.latency_samples() } else { 0 };
         self.shared.lp_omits_split.store(self.any_split_bands && linear, Ordering::Relaxed);
@@ -961,7 +1004,7 @@ impl Engine {
             self.last_window_parameter = wp;
             self.last_curve_request = None;
         }
-        if self.shared.force_kernel.swap(false, Ordering::Relaxed) {
+        if self.shared.force_kernel.load(Ordering::Relaxed) && self.shared.force_kernel.swap(false, Ordering::Relaxed) {
             self.last_curve_request = None;
             self.curve_submit_pending = true;
         }
@@ -1021,6 +1064,7 @@ impl Engine {
         self.apply_monitor(buf, n);
         self.apply_latency_transition(buf, n);
         self.publish_applied_graph(&params, solo);
+        self.params = Some(params);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1043,7 +1087,11 @@ impl Engine {
             self.side_linear.set_current_and_target(side_db_to_linear(v[g::SIDE_GAIN]));
             self.pan_position.set_current_and_target(pan_to_position(v[g::OUTPUT_PAN]));
             self.bypass_wet.set_current_and_target(0.0);
-            self.apply_band_targets(params, None, true);
+            if !self.targets_applied {
+                self.apply_band_targets(params, None, true);
+                self.targets_applied = true;
+            }
+            self.bands_settled = false;
             self.was_fully_bypassed = true;
             return;
         }
@@ -1061,14 +1109,17 @@ impl Engine {
                 self.dry_input.ch(c)[..n].copy_from_slice(&ch[off..off + n]);
             }
         }
+        let any_dynamic = self.any_dynamic;
         // The detectors read the undelayed input: copy it out before the delay line rewrites the buffer.
         let mut det = std::mem::take(&mut self.detector_scratch);
-        for (c, ch) in buf.iter().enumerate().take(main_ch) {
-            det.ch(c)[..n].copy_from_slice(&ch[off..off + n]);
-        }
-        if main_ch < 2 {
-            let (l, r) = (&det.l, &mut det.r);
-            r[..n].copy_from_slice(&l[..n]);
+        if any_dynamic || needs_delayed_dry {
+            for (c, ch) in buf.iter().enumerate().take(main_ch) {
+                det.ch(c)[..n].copy_from_slice(&ch[off..off + n]);
+            }
+            if main_ch < 2 {
+                let (l, r) = (&det.l, &mut det.r);
+                r[..n].copy_from_slice(&l[..n]);
+            }
         }
         if self.lookahead_samples > 0 && !self.delay_l.is_empty() {
             for (c, ch) in buf.iter().enumerate().take(main_ch) {
@@ -1098,28 +1149,28 @@ impl Engine {
         if self.split_engaged {
             self.separate_split_streams(v, buf, off, n);
         }
-        let any_dynamic = params.iter().any(|b| b.dynamic && rm::supports_dynamics(b.ty) && is_audible(b, solo));
-        for i in 0..NUM_BANDS {
-            self.bands[i].set_pan(params[i].pan);
-            if self.bands[i].stereo_mode() != params[i].stereo_mode {
-                self.bands[i].set_stereo_mode(params[i].stereo_mode);
-                self.bands[i].reset_state();
+        // Pan and placement follow the values; every other path that sets them uses the same ones.
+        if self.fresh {
+            for i in 0..NUM_BANDS {
+                self.bands[i].set_pan(params[i].pan);
+                if self.bands[i].stereo_mode() != params[i].stereo_mode {
+                    self.bands[i].set_stereo_mode(params[i].stereo_mode);
+                    self.bands[i].reset_state();
+                }
             }
         }
-        let modulate = self.smoothers.iter().any(|s| {
-            s.log_frequency.is_smoothing() || s.gain_db.is_smoothing() || s.log_q.is_smoothing() || s.wet_mix.is_smoothing() || s.split_trans_db.is_smoothing() || s.split_tail_db.is_smoothing()
-        });
+        let modulate = !self.bands_settled
+            && self.smoothers.iter().any(|s| {
+                s.log_frequency.is_smoothing() || s.gain_db.is_smoothing() || s.log_q.is_smoothing() || s.wet_mix.is_smoothing() || s.split_trans_db.is_smoothing() || s.split_tail_db.is_smoothing()
+            });
         if !modulate && !any_dynamic {
-            for s in self.smoothers.iter_mut() {
-                let k = n as i32;
-                s.log_frequency.skip(k);
-                s.gain_db.skip(k);
-                s.log_q.skip(k);
-                s.wet_mix.skip(k);
-                s.split_trans_db.skip(k);
-                s.split_tail_db.skip(k);
+            // No smoother moves, so skipping them is a no-op, and the band targets are what the
+            // bands hold unless something designed them since.
+            if !self.targets_applied {
+                self.apply_band_targets(params, None, true);
+                self.targets_applied = true;
             }
-            self.apply_band_targets(params, None, true);
+            self.bands_settled = true;
             let mut mixes = [SliceMix::default(); NUM_BANDS];
             for i in 0..NUM_BANDS {
                 let w = self.smoothers[i].wet_mix.current();
@@ -1127,6 +1178,8 @@ impl Engine {
             }
             self.process_bands(v, buf, off, n, &mixes, linear, 0);
         } else {
+            self.targets_applied = false;
+            self.bands_settled = false;
             let mut pos = 0;
             while pos < n {
                 let count = CONTROL_INTERVAL.min(n - pos);
@@ -1781,6 +1834,13 @@ impl Engine {
     }
 
     fn publish_applied_graph(&mut self, params: &[BandState; NUM_BANDS], solo: bool) {
+        self.shared.lp_designs.store(self.linear_phase.completed_designs(), Ordering::Relaxed);
+        // Unchanged inputs rebuild the same snapshot; republish it only if someone else (the other
+        // engine, the editor's idle graph) published since.
+        if !self.graph_dirty && self.shared.graph_generation.load(Ordering::Acquire) == self.graph_seen {
+            return;
+        }
+        self.graph_dirty = false;
         let snap = &mut self.graph_scratch;
         snap.sample_rate = self.current_sample_rate;
         for i in 0..NUM_BANDS {
@@ -1814,9 +1874,9 @@ impl Engine {
                 d.stage_count = 0;
             }
         }
+        // Count before publishing: an idle graph the editor publishes meanwhile counts after it.
+        self.graph_seen = self.shared.graph_generation.fetch_add(1, Ordering::Release) + 1;
         self.shared.graph.publish(**snap);
-        self.shared.graph_generation.fetch_add(1, Ordering::Release);
-        self.shared.lp_designs.store(self.linear_phase.completed_designs(), Ordering::Relaxed);
     }
 
     pub fn latency(&self) -> usize {
@@ -1882,3 +1942,4 @@ pub fn build_idle_graph(values: &[f32], sample_rate: f64) -> GraphSnapshot {
 pub fn env_db(g: f32) -> f32 {
     gain_to_db(g, -100.0)
 }
+

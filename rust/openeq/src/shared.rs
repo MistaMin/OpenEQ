@@ -188,6 +188,13 @@ impl Shared {
         self.controller.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The editor's graph while no audio runs. Bumps `graph_generation`, so an engine that runs
+    /// after all publishes its own snapshot over this one.
+    pub fn publish_idle_graph(&self, snap: GraphSnapshot) {
+        self.graph.publish(snap);
+        self.graph_generation.fetch_add(1, Ordering::Release);
+    }
+
     pub fn clear_meter_clip(&self) {
         self.meter_clipped.store(false, Ordering::Relaxed);
         self.meter_max_peak.store(0.0);
