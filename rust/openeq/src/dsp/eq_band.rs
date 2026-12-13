@@ -68,6 +68,7 @@ pub struct EqBand {
     /// Every input of the installed design. The check above compares the designed q and frequency,
     /// which several types change, so it misses for them on every call: repeated inputs end here.
     design_key: Option<(FilterType, u32, u32, u32, i32, i32, u64)>,
+    digital_plus: rm::DigitalPlusGrid,
 }
 
 impl Default for EqBand {
@@ -92,6 +93,7 @@ impl Default for EqBand {
             sample_rate: 44100.0,
             digital_plus_steps: 0,
             design_key: None,
+            digital_plus: rm::DigitalPlusGrid::default(),
         }
     }
 }
@@ -143,20 +145,14 @@ impl EqBand {
         let mut to_write = designed.stage_count.clamp(1, MAX_STAGES);
 
         if self.digital_plus_steps > 0 && to_write < MAX_STAGES {
-            let mut ex1 = [0.0f64; MAX_STAGES];
-            let mut ex2 = [0.0f64; MAX_STAGES];
             let mut i = 0;
             while i < designed.stage_count && to_write < MAX_STAGES {
-                let mut existing = 0;
-                let mut step = 0;
-                while step < self.digital_plus_steps && to_write < MAX_STAGES {
-                    let (d1, d2) = rm::digital_plus_all_pass_coefficients(&designed.raw[i], designed.frequency, self.sample_rate, 0.5, 2.0, &ex1[..existing], &ex2[..existing]);
-                    ex1[existing] = d1;
-                    ex2[existing] = d2;
-                    existing += 1;
+                let mut all_passes = [(0.0, 0.0); MAX_STAGES];
+                let steps = (self.digital_plus_steps as usize).min(MAX_STAGES - to_write);
+                self.digital_plus.all_passes(&designed.raw[i], designed.frequency, self.sample_rate, &mut all_passes[..steps]);
+                for &(d1, d2) in &all_passes[..steps] {
                     designed.raw[to_write] = [d2, d1, 1.0, 1.0, d1, d2];
                     to_write += 1;
-                    step += 1;
                 }
                 i += 1;
             }
