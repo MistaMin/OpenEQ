@@ -2,56 +2,85 @@
 
 use super::actions::*;
 use super::gfx::{self, take_bottom, take_left, take_right, take_top, Align, R};
-use super::theme::{self, alpha, brighter};
-use super::widgets::{Hit, Kind, Ui};
-use super::{graph, panels, spectrum, OpenEqEditor, Tab};
+use super::theme::{alpha, brighter};
+use super::widgets::{Hit, Kind, Meter, Ui};
+use super::{graph, panels, spectrum, OpenEqEditor};
 use crate::engine::build_idle_graph;
 use crate::params::g;
 use crate::registry;
 use openplugin::dri::goodlookindri::color::Color as C;
-use openplugin::dri::goodlookindri::scene::Scene;
+use openplugin::dri::goodlookindri::scene::{Point, Scene};
 use std::sync::atomic::Ordering;
 
 pub struct Layout {
-    pub row1: R,
-    pub row2: R,
-    pub input: R,
-    pub output: R,
+    pub topbar: R,
+    pub engine_btn: R,
+    pub input_rail: R,
+    pub output_rail: R,
     pub graph_bounds: R,
     pub hud: R,
     pub keys: Option<R>,
     pub plot: R,
     pub inspector: R,
+    pub engine_popover: Option<R>,
+    pub io_popover: Option<R>,
 }
 
+pub const BAR_H: f32 = 42.0;
+/// The top bar's centre group left of the Engine key: Undo | Redo, A | B, Preset, MODE, 8 apart.
+const CENTRE_LEAD: f32 = 92.0 + 56.0 + 76.0 + 164.0 + 4.0 * 8.0;
+/// The right group: MON 48, polarity 30, BYPASS 62, Full 44, Settings 62, 6 apart.
+const RIGHT_W: f32 = 48.0 + 30.0 + 62.0 + 44.0 + 62.0 + 4.0 * 6.0;
+
 impl OpenEqEditor {
+    /// 0 in the narrowest window (1100 points), 1 in the widest (1900): the badge and Engine widen.
+    fn bar_t(&self) -> f32 {
+        ((self.width - 1100.0) / 800.0).clamp(0.0, 1.0)
+    }
+
+    /// The top bar's left group: title, version, track colour and the instance badge.
+    fn bar_left(&self) -> [R; 4] {
+        let mut b = gfx::reduced((0.0, 0.0, self.width, BAR_H), 12.0, 7.0);
+        let title = take_left(&mut b, 58.0);
+        take_left(&mut b, 6.0);
+        let version = take_left(&mut b, gfx::text_width(crate::VERSION_LABEL, 8.5).ceil() + 2.0);
+        take_left(&mut b, 8.0);
+        let swatch = gfx::centred(take_left(&mut b, 6.0), 6.0, 14.0);
+        take_left(&mut b, 6.0);
+        [title, version, swatch, take_left(&mut b, 124.0 + 44.0 * self.bar_t())]
+    }
+
     pub(super) fn layout(&self) -> Layout {
         let mut b: R = (0.0, 0.0, self.width, self.height);
-        let mut top = take_top(&mut b, 68.0);
-        let row1 = gfx::reduced(take_top(&mut top, 36.0), 8.0, 2.0);
-        let row2 = gfx::reduced(top, 8.0, 2.0);
-        let output = gfx::reduced(take_right(&mut b, 140.0), 4.0, 4.0);
-        let input = gfx::reduced(take_left(&mut b, 112.0), 4.0, 4.0);
-        let graph_bounds = gfx::reduced(b, 6.0, 6.0);
+        let topbar = take_top(&mut b, BAR_H);
+        let input_rail = gfx::reduced(take_left(&mut b, 34.0), 2.0, 4.0);
+        let output_rail = gfx::reduced(take_right(&mut b, 40.0), 2.0, 4.0);
+        let graph_bounds = gfx::reduced(b, 4.0, 4.0);
+        // The centre group sits midway between the left and right groups.
+        let badge = self.bar_left()[3];
+        let (left_end, right_start) = (badge.0 + badge.2, self.width - 12.0 - RIGHT_W);
+        let engine_w = 86.0 + 10.0 * self.bar_t();
+        let cx = left_end + ((right_start - left_end - CENTRE_LEAD - engine_w) * 0.5).max(0.0);
+        let engine_btn = (cx + CENTRE_LEAD, 7.0, engine_w, 28.0);
         let mut area = gfx::reduced(graph_bounds, 4.0, 4.0);
-        let mut hud_row = take_top(&mut area, 24.0);
-        let hud = take_right(&mut hud_row, 380.0);
-        let keys = self.keys_visible.then(|| take_bottom(&mut area, 34.0));
-        let (cw, ch) = (480.0, 28.0);
-        let (ow, oh) = (840.0, if self.tab == Tab::Dyn { 252.0 } else { 196.0 });
-        let (w, h) = if self.inspector_open { (ow, oh) } else { (cw, ch) };
+        let mut hud_row = take_top(&mut area, 26.0);
+        let hud = take_right(&mut hud_row, 318.0);
+        let keys = self.keys_visible.then(|| take_bottom(&mut area, 32.0));
+        // One open height for every tab, so switching tabs never moves the graph's view.
+        let (w, h) = if self.inspector_open { ((graph_bounds.2 - 24.0).clamp(640.0, 880.0), 236.0) } else { ((graph_bounds.2 - 24.0).min(620.0), 32.0) };
         let inspector = match self.inspector_moved {
             None => {
-                let cx = graph_bounds.0 + graph_bounds.2 * 0.5;
-                let by = graph_bounds.1 + graph_bounds.3 - if self.keys_visible { 38.0 } else { 6.0 };
-                (cx - w * 0.5, by - h, w, h)
+                let by = graph_bounds.1 + graph_bounds.3 - if self.keys_visible { 40.0 } else { 8.0 };
+                (graph_bounds.0 + (graph_bounds.2 - w) * 0.5, by - h, w, h)
             }
-            Some((x, y)) => {
-                let m = 4.0;
-                (x.clamp(m, (self.width - w - m).max(m)), y.clamp(m, (self.height - h - m).max(m)), w, h)
-            }
+            Some((x, y)) => (x.clamp(4.0, (self.width - w - 4.0).max(4.0)), y.clamp(44.0, (self.height - h - 4.0).max(44.0)), w, h),
         };
-        Layout { row1, row2, input, output, graph_bounds, hud, keys, plot: area, inspector }
+        let engine_popover = self.engine_open.then(|| (engine_btn.0.clamp(8.0, (self.width - 364.0).max(8.0)), 46.0, 356.0, 274.0));
+        let io_popover = self.io_open.then(|| {
+            let y = (48.0 + (graph_bounds.3 - 368.0) * 0.5).max(48.0);
+            ((output_rail.0 - 304.0).max(8.0), y.min(self.height - 372.0).max(48.0), 296.0, 368.0)
+        });
+        Layout { topbar, engine_btn, input_rail, output_rail, graph_bounds, hud, keys, plot: area, inspector, engine_popover, io_popover }
     }
 
     pub(super) fn idle_graph(&mut self) {
@@ -114,63 +143,7 @@ impl OpenEqEditor {
             s.fill_ellipse_solid(gfx::rect(gfx::circle_r(cx, cy, rr)), alpha(C(0xff000000), 0.05 + 0.1 * i as f32 * 0.3));
         }
         gfx::stroke_round(s, full, 0.0, p.chassis_rim, 1.0);
-        let bar = gfx::reduced((0.0, 0.0, self.width, 70.0), 1.0, 1.0);
-        gfx::gradient_round(s, bar, 4.0, p.bar_top, p.bar_bottom);
-        gfx::stroke_round(s, bar, 4.0, p.panel_edge, 1.0);
-        gfx::hline(s, bar.1 + 1.0, bar.0 + 4.0, bar.0 + bar.2 - 4.0, C(0x2effffff));
-
-        // Row 1: title, version, instance badge; master keys right; undo, A/B, preset in the centre.
-        let mut r1 = l.row1;
-        gfx::text(s, (r1.0, r1.1, 90.0, 28.0), "OpenEQ", 22.0, p.bar_text, Align::Left);
-        take_left(&mut r1, 90.0);
-        gfx::text(s, gfx::centred(take_left(&mut r1, 58.0), 58.0, 16.0), crate::VERSION_LABEL, 8.5, p.bar_text_dim, Align::Left);
-        take_left(&mut r1, 4.0);
-        let swatch = gfx::centred(take_left(&mut r1, 10.0), 8.0, 16.0);
-        if let Some(col) = self.badge.1 {
-            let argb = 0xff00_0000 | (col >> 8);
-            gfx::fill_round(s, swatch, 2.0, C(argb));
-            gfx::stroke_round(s, swatch, 2.0, alpha(C(0xff000000), 0.5), 0.75);
-        }
-        take_left(&mut r1, 2.0);
-        let inst = gfx::reduced(take_left(&mut r1, 170.0), 0.0, 2.0);
-        let badge = self.badge.0.clone();
-        ui.bar_button(s, inst, &badge, self.editing_other(), B_INST, if self.editing_other() { "This window is editing another instance. Click to switch." } else { "Instances in this session, by track name. Choose one to edit it in this window." });
-        ui.bar_button(s, gfx::reduced(take_right(&mut r1, 68.0), 2.0, 2.0), "Settings", false, B_SETTINGS, "Global settings: wheel direction, knob speed, floating controller, refresh rate, favourites.");
-        ui.bar_button(s, gfx::reduced(take_right(&mut r1, 48.0), 2.0, 2.0), if self.full { "Window" } else { "Full" }, false, B_FULL, "Fill the display, or return to the previous size. Hosts may not allow plugin windows to resize.");
-        let bypass = gfx::reduced(take_right(&mut r1, 78.0), 4.0, 2.0);
-        ui.pill(s, bypass, "BYPASS", self.v(g::BYPASS) > 0.5, p.output, true, Hit::Toggle { param: g::BYPASS }, "Bypass the whole plugin");
-        let pol = gfx::reduced(take_right(&mut r1, 86.0), 2.0, 2.0);
-        ui.pill(s, pol, "\u{00D8} INVERT", self.v(g::POLARITY) > 0.5, p.output, true, Hit::Toggle { param: g::POLARITY }, "Invert the wet output polarity. Dry bypass is unchanged.");
-        let mon = gfx::reduced(take_right(&mut r1, 84.0), 2.0, 2.0);
-        let mut mr = mon;
-        gfx::text(s, take_top(&mut mr, 11.0), "MONITOR", 8.0, p.bar_text_dim, Align::Centre);
-        let mode = self.sh().map(|sh| sh.monitor_mode.load(Ordering::Relaxed)).unwrap_or(0);
-        ui.bar_button(s, gfx::reduced(mr, 4.0, 0.0), graph::monitor_label(mode), mode != 0, B_MONITOR, "Monitor: LR, left, right, mid or side. Temporary, not saved.");
-        let cw = r1.2.min(360.0);
-        let mut centre = (r1.0 + (r1.2 - cw) * 0.5, r1.1, cw, r1.3);
-        let can_undo = self.sh().map(|sh| sh.controller().can_undo()).unwrap_or(false);
-        let _ = can_undo;
-        ui.bar_button(s, gfx::reduced(take_left(&mut centre, 56.0), 2.0, 2.0), "Undo", false, B_UNDO, "Undo the last graph edit");
-        ui.bar_button(s, gfx::reduced(take_left(&mut centre, 56.0), 2.0, 2.0), "Redo", false, B_REDO, "Redo the last graph edit");
-        take_left(&mut centre, 6.0);
-        let slot = self.sh().map(|sh| sh.controller().ab_slot).unwrap_or(0);
-        ui.bar_button(s, gfx::reduced(take_left(&mut centre, 30.0), 1.0, 2.0), "A", slot == 0, B_A, "Hear slot A");
-        ui.bar_button(s, gfx::reduced(take_left(&mut centre, 30.0), 1.0, 2.0), "B", slot == 1, B_B, "Hear slot B");
-        take_left(&mut centre, 6.0);
-        ui.bar_button(s, gfx::reduced(centre, 2.0, 2.0), "Preset", false, B_PRESET, "Factory presets. User files live in the OpenEQ Presets folder.");
-
-        // Row 2: engine and mode.
-        let mut r2 = l.row2;
-        ui.cycle(s, gfx::reduced(take_left(&mut r2, 176.0), 2.0, 2.0), g::PROCESSING_MODE, "MODE", true, false, true, 0, "Zero Latency, Linear Phase, Analog, Mix or Analog ZL");
-        take_left(&mut r2, 10.0);
-        ui.cycle(s, gfx::reduced(take_left(&mut r2, 156.0), 2.0, 2.0), g::LINEAR_PHASE_QUALITY, "QUALITY", true, false, true, 0, "Linear-phase FIR length");
-        take_left(&mut r2, 10.0);
-        ui.cycle(s, gfx::reduced(take_left(&mut r2, 124.0), 2.0, 2.0), g::MIX_CROSSOVER, "XOVER", true, false, true, 0, "Mix mode: the frequency where minimum phase hands over to linear phase");
-        let os = gfx::reduced(take_right(&mut r2, 112.0), 2.0, 2.0);
-        ui.pill(s, os, "2x OVERSAMPLE", self.v(g::OVERSAMPLE2X) > 0.5, p.bar_key_on, true, Hit::Toggle { param: g::OVERSAMPLE2X }, "2x oversampling: the processing runs at twice the rate. Reports its latency. Costs more CPU.");
-        take_right(&mut r2, 6.0);
-        let ul = gfx::reduced(take_right(&mut r2, 84.0), 2.0, 2.0);
-        ui.pill(s, ul, "117-BIT", self.v(g::ULTRA_PRECISION) > 0.5, p.bar_key_on, true, Hit::Toggle { param: g::ULTRA_PRECISION }, "117-bit ultra-high precision: double-double filter state. Costs more CPU. Saved with the session.");
+        self.paint_top_bar(s, &mut ui, &l);
 
         // Scope.
         let gb = l.graph_bounds;
@@ -180,9 +153,8 @@ impl OpenEqEditor {
         gfx::stroke_round(s, gb, 6.0, p.scope_border, 1.0);
         gfx::stroke_round(s, gfx::reduced(gb, 1.5, 1.5), 5.0, C(0x2affffff), 0.75);
 
-        // Columns.
-        self.paint_input(s, &mut ui, l.input);
-        self.paint_output(s, &mut ui, l.output);
+        self.paint_input(s, &mut ui, l.input_rail);
+        self.paint_output(s, &mut ui, l.output_rail);
 
         // Analyzer and graph.
         let plot = l.plot;
@@ -197,27 +169,28 @@ impl OpenEqEditor {
             graph.paint(s, &super::actions::ReadCtx { ed: self }, &snap);
             self.graph = graph;
             s.pop_clip();
-            let notice = self.restriction_notice();
-            let ink = if p.light && source < 3 { p.scope_ink } else { C(0xffffffff) };
-            gfx::text(s, (gb.0 + 12.0, gb.1 + 6.0, gb.2 - 360.0, 16.0), &notice, 11.0, ink, Align::Left);
         }
-
-        // HUD keys on the graph.
-        let mut hud = l.hud;
-        let source = self.sh().map(|sh| sh.spectrum_source.load(Ordering::Relaxed)).unwrap_or(0);
-        const SOURCES: [&str; 6] = ["POST", "PRE", "SIDE", "WATER", "SPECTRO", "SPEC 3D"];
-        ui.button(s, gfx::reduced(take_right(&mut hud, 70.0), 2.0, 2.0), SOURCES[source.clamp(0, 5) as usize], false, B_SOURCE, "Analyzer view: post, pre, external sidechain, 3D waterfall, spectrogram, or 3D spectrogram. Not saved.");
-        ui.button(s, gfx::reduced(take_right(&mut hud, 56.0), 2.0, 2.0), &format!("{} dB", graph::range_db() as i32), false, B_RANGE, "Graph range: 12, 18, or 30 dB. Global, and not saved.");
-        ui.button(s, gfx::reduced(take_right(&mut hud, 50.0), 2.0, 2.0), "FFT", false, B_FFT, "Analyzer resolution, speed, and range. Global, and not saved.");
-        ui.button(s, gfx::reduced(take_right(&mut hud, 50.0), 2.0, 2.0), "Keys", self.keys_visible, B_KEYS, "Show a piano keyboard. Click a key to set the selected band's frequency to that note.");
-        ui.button(s, gfx::reduced(take_right(&mut hud, 54.0), 2.0, 2.0), "Grab", self.graph.grab_armed, B_GRAB, "Freeze the spectrum, then drag on empty graph space to place a bell on the nearest peak. The grab is not saved.");
-        ui.button(s, gfx::reduced(take_right(&mut hud, 50.0), 2.0, 2.0), "List", self.tab == Tab::List, B_LIST, "Show or hide the band list. Drag cards to reorder, double-click a value to edit it.");
+        let notice = self.restriction_notice();
+        if !notice.is_empty() {
+            let r = (gb.0 + 10.0, gb.1 + 8.0, (gfx::text_width(&notice, 10.5) + 22.0).min(gb.2 - 350.0).max(0.0), 22.0);
+            gfx::fill_round(s, r, 11.0, p.popover_bg);
+            gfx::stroke_round(s, r, 11.0, alpha(p.warn, 0.7), 1.0);
+            gfx::text(s, gfx::reduced(r, 11.0, 0.0), &notice, 10.5, p.menu_text, Align::Left);
+        }
+        self.paint_hud(s, &mut ui, l.hud);
 
         if let Some(k) = l.keys {
             self.paint_keys(s, k);
         }
 
         panels::paint_inspector(self, s, &mut ui, l.inspector);
+        // Popovers float over the inspector, under the settings sheet, alerts and menus.
+        if let Some(r) = l.engine_popover {
+            paint_engine_popover(s, &mut ui, r);
+        }
+        if let Some(r) = l.io_popover {
+            paint_io_popover(s, &mut ui, r);
+        }
 
         if self.settings_open {
             panels::paint_settings(self, s, &mut ui, full);
@@ -242,73 +215,108 @@ impl OpenEqEditor {
         self.regions = ui.regions;
     }
 
-    fn paint_column_frame(s: &mut Scene, p: &theme::Palette, r: R, title: &str) {
-        let b = gfx::reduced(r, 2.0, 2.0);
-        gfx::fill_round(s, (b.0, b.1 + 1.0, b.2, b.3), 6.0, alpha(C(0xff000000), 0.40));
-        gfx::gradient_round(s, b, 6.0, p.panel_top, p.panel_bottom);
-        gfx::stroke_round(s, b, 6.0, p.panel_edge, 1.0);
-        gfx::text(s, (b.0, b.1, b.2, 24.0), title, 11.0, p.text_bright, Align::Centre);
-        gfx::hline(s, r.1 + 25.0, b.0 + 6.0, b.0 + b.2 - 6.0, alpha(p.panel_edge, 0.6));
+    /// One 42-point row: title, version, track colour and instance left; Undo | Redo, A | B, Preset,
+    /// MODE and Engine in the centre; monitor, polarity, bypass, window size and settings right.
+    fn paint_top_bar(&self, s: &mut Scene, ui: &mut Ui, l: &Layout) {
+        let p = ui.p;
+        let tb = l.topbar;
+        s.fill_rect(gfx::rect(tb), p.bar_top, p.bar_bottom, true);
+        gfx::hline(s, tb.1 + tb.3 - 1.0, tb.0, tb.0 + tb.2, p.border_subtle);
+
+        let [title, version, swatch, badge] = self.bar_left();
+        // Drawn twice, half a point apart: the bundled face has no bold.
+        gfx::text(s, title, "OpenEQ", 16.0, p.bar_text, Align::Left);
+        gfx::text(s, (title.0 + 0.5, title.1, title.2, title.3), "OpenEQ", 16.0, p.bar_text, Align::Left);
+        gfx::text(s, (version.0, version.1 + 2.5, version.2, version.3), crate::VERSION_LABEL, 8.5, p.bar_text_dim, Align::Left);
+        if let Some(col) = self.badge.1 {
+            gfx::fill_round(s, swatch, 2.0, C(0xff00_0000 | (col >> 8)));
+            gfx::stroke_round(s, swatch, 2.0, alpha(C(0xff000000), 0.5), 0.75);
+        }
+        let other = self.editing_other();
+        let tip = if other { "This window is editing another instance. Click to switch." } else { "Instances in this session, by track name. Choose one to edit it in this window." };
+        let name = if gfx::text_width(&self.badge.0, 12.0) > badge.2 - 26.0 { goodlookindri_shell::text::ellipsize(&self.badge.0, 12.0, badge.2 - 26.0) } else { self.badge.0.clone() };
+        ui.bar_button(s, badge, &name, other, B_INST, tip);
+        caret(s, badge, if other { C(0xffffffff) } else { p.bar_text_dim });
+
+        let mut c = (l.engine_btn.0 - CENTRE_LEAD, l.engine_btn.1, CENTRE_LEAD, l.engine_btn.3);
+        let (can_undo, can_redo, slot) = self.sh().map(|sh| {
+            let c = sh.controller();
+            (c.can_undo(), c.can_redo(), c.ab_slot)
+        }).unwrap_or((false, false, 0));
+        segmented(s, ui, take_left(&mut c, 92.0), &[("Undo", false, can_undo, B_UNDO, "Undo the last edit (Cmd-Z)"), ("Redo", false, can_redo, B_REDO, "Redo the last undone edit (Cmd-Shift-Z)")]);
+        take_left(&mut c, 8.0);
+        segmented(s, ui, take_left(&mut c, 56.0), &[("A", slot == 0, true, B_A, "Hear slot A"), ("B", slot == 1, true, B_B, "Hear slot B")]);
+        take_left(&mut c, 8.0);
+        bar_key(s, ui, take_left(&mut c, 76.0), "Preset", false, p.accent_primary, None, true, B_PRESET, "Factory presets. User files live in the OpenEQ Presets folder.");
+        take_left(&mut c, 8.0);
+        ui.inline_choice(s, take_left(&mut c, 164.0), g::PROCESSING_MODE, "MODE", false, true, 0, "Zero Latency, Linear Phase, Analog, Mix or Analog ZL");
+        let busy = (self.v(g::OVERSAMPLE2X) > 0.5 || self.v(g::ULTRA_PRECISION) > 0.5).then_some(p.accent_primary);
+        bar_key(s, ui, l.engine_btn, "Engine", self.engine_open, p.accent_primary, busy, true, B_ENGINE, "DSP engine: oversampling, precision, linear-phase quality, FIR window and offline render. The dot shows 2x or 117-bit is on. Key: E");
+
+        let mut r = gfx::reduced(tb, 12.0, 7.0);
+        bar_key(s, ui, take_right(&mut r, 62.0), "Settings", self.settings_open, p.accent_primary, None, false, B_SETTINGS, "Global settings: wheel direction, knob speed, floating controller, refresh rate, favourites.");
+        take_right(&mut r, 6.0);
+        bar_key(s, ui, take_right(&mut r, 44.0), if self.full { "Win" } else { "Full" }, false, p.accent_primary, None, false, B_FULL, "Fill the display, or return to the previous size. Hosts may not allow plugin windows to resize.");
+        take_right(&mut r, 6.0);
+        ui.toggle(s, take_right(&mut r, 62.0), g::BYPASS, "BYPASS", p.danger, true, "Bypass the whole plugin");
+        take_right(&mut r, 6.0);
+        ui.toggle(s, take_right(&mut r, 30.0), g::POLARITY, "\u{00D8}", p.accent_primary, true, "Invert wet output polarity");
+        take_right(&mut r, 6.0);
+        let mode = self.sh().map(|sh| sh.monitor_mode.load(Ordering::Relaxed)).unwrap_or(0);
+        bar_key(s, ui, take_right(&mut r, 48.0), &format!("MON {}", graph::monitor_label(mode)), mode != 0, p.warn, None, false, B_MONITOR, "Monitor: LR, left, right, mid or side. Temporary, not saved.");
     }
 
-    fn paint_input(&mut self, s: &mut Scene, ui: &mut Ui, r: R) {
+    /// The graph's keys, in one strip at its top right.
+    fn paint_hud(&self, s: &mut Scene, ui: &mut Ui, hud: R) {
+        const SOURCES: [&str; 6] = ["POST", "PRE", "SIDE", "WATER", "SPECTRO", "SPEC 3D"];
         let p = ui.p;
-        Self::paint_column_frame(s, &p, r, "INPUT");
-        let mut b = gfx::reduced(r, 6.0, 6.0);
-        take_top(&mut b, 24.0);
-        let meter = gfx::reduced(take_left(&mut b, super::widgets::METER_WIDTH), 2.0, 4.0);
-        take_left(&mut b, 4.0);
-        let kh = b.3.min(132.0);
-        let knob = take_top(&mut b, kh);
+        let mut h = hud;
+        let strip = take_right(&mut h, 72.0 + 54.0 + 42.0 + 48.0 + 46.0 + 4.0 * 4.0 + 6.0);
+        gfx::fill_round(s, strip, 6.0, p.popover_bg);
+        gfx::stroke_round(s, strip, 6.0, p.border_subtle, 1.0);
+        let mut k = gfx::reduced(strip, 3.0, 2.0);
+        let source = self.sh().map(|sh| sh.spectrum_source.load(Ordering::Relaxed)).unwrap_or(0);
+        let acc = p.accent_primary;
+        bar_key(s, ui, take_left(&mut k, 72.0), SOURCES[source.clamp(0, 5) as usize], false, acc, None, true, B_SOURCE, "Analyzer view: post, pre, external sidechain, 3D waterfall, spectrogram or 3D spectrogram. The wheel steps through them. Not saved.");
+        take_left(&mut k, 4.0);
+        bar_key(s, ui, take_left(&mut k, 54.0), &format!("\u{00B1}{} dB", graph::range_db() as i32), false, acc, None, false, B_RANGE, "Graph range: 12, 18 or 30 dB. Global, and not saved.");
+        take_left(&mut k, 4.0);
+        bar_key(s, ui, take_left(&mut k, 42.0), "FFT", false, acc, None, false, B_FFT, "Analyzer resolution, speed and range. Global, and not saved.");
+        take_left(&mut k, 4.0);
+        bar_key(s, ui, take_left(&mut k, 48.0), "Grab", self.graph.grab_armed, acc, None, false, B_GRAB, "Freeze the spectrum, then drag on empty graph space to place a bell on the nearest peak. The grab is not saved.");
+        take_left(&mut k, 4.0);
+        bar_key(s, ui, take_left(&mut k, 46.0), "Keys", self.keys_visible, acc, None, false, B_KEYS, "Show a piano keyboard. Click a key to set the selected band's frequency to that note. Key: K");
+    }
+
+    fn paint_input(&self, s: &mut Scene, ui: &mut Ui, r: R) {
+        let p = ui.p;
+        let (meter, trim) = rail(s, ui, r, "IN", 36.0, B_INPUT_CLEAR, "Click to restart the highest input peak");
         let maxp = self.sh().map(|sh| sh.input_max_peak.load()).unwrap_or(0.0);
+        s.clip_round(gfx::rect(meter), 2.0);
         self.in_meter.paint(s, &p, meter, maxp, maxp >= 0.999);
-        ui.add_button_region(super::widgets::Meter::readout_area(meter), B_INPUT_CLEAR, "Click to restart the highest input peak");
-        ui.add_button_region((r.0, r.1, r.2, 34.0), B_INPUT_CLEAR, "");
-        ui.knob(s, knob, g::INPUT_GAIN, "TRIM", Kind::Gain, p.output, true, "Input trim, applied before the EQ and the analyzer (-24 dB to +24 dB)");
+        s.pop_clip();
+        ui.mini_value_pill(s, trim, g::INPUT_GAIN, "TRIM", Kind::Gain, p.output, true, "Input trim (-24 dB to +24 dB). Drag or double-click.");
     }
 
-    fn paint_output(&mut self, s: &mut Scene, ui: &mut Ui, r: R) {
+    fn paint_output(&self, s: &mut Scene, ui: &mut Ui, r: R) {
         let p = ui.p;
-        Self::paint_column_frame(s, &p, r, "OUTPUT");
-        let mut b = gfx::reduced(r, 6.0, 6.0);
-        take_top(&mut b, 24.0);
-        let meter = gfx::reduced(take_left(&mut b, super::widgets::METER_WIDTH), 2.0, 4.0);
-        take_left(&mut b, 4.0);
-        let (caption_h, auto_h) = (13.0, 22.0);
-        let knob_h = ((b.3 - 3.0 * caption_h - auto_h - 8.0) / 6.0).max(40.0);
-        let place = |b: &mut R| gfx::reduced(take_top(b, knob_h), 0.0, 1.0);
-        let caption = |s: &mut Scene, area: R, label: &str| {
-            gfx::text(s, area, label, 8.5, p.text_dim, Align::Left);
-            let tw = gfx::text_width(label, 8.5) + 6.0;
-            gfx::hline(s, (area.1 + area.3 * 0.5).round(), area.0 + tw, area.0 + area.2, alpha(p.panel_edge, 0.7));
-        };
-        let c0 = take_top(&mut b, caption_h);
-        caption(s, c0, "LEVEL");
-        let k = place(&mut b);
-        ui.knob(s, k, g::OUTPUT_GAIN, "OUTPUT", Kind::Gain, C(0xff35c6f0), true, "Output gain");
-        let a = take_top(&mut b, auto_h);
-        ui.toggle(s, a, g::AUTO_GAIN, "AUTO", p.output, true, "Auto gain: compensates the level change of the EQ curve");
-        take_top(&mut b, 2.0);
-        let k = place(&mut b);
-        ui.knob(s, k, g::GAIN_SCALE, "SCALE", Kind::Level, C(0xff38bdf8), true, "Gain scale: multiplies every band's gain");
-        take_top(&mut b, 3.0);
-        let c1 = take_top(&mut b, caption_h);
-        caption(s, c1, "STEREO");
-        let k = place(&mut b);
-        ui.knob(s, k, g::STEREO_WIDTH, "WIDTH", Kind::Level, C(0xffa78bfa), true, "Stereo width");
-        let k = place(&mut b);
-        ui.knob(s, k, g::OUTPUT_PAN, "PAN", Kind::Pan, C(0xff34d399), true, "Output balance");
-        let k = place(&mut b);
-        ui.knob(s, k, g::SIDE_GAIN, "SIDE", Kind::SideDb, C(0xffec4899), true, "Side level");
-        take_top(&mut b, 3.0);
-        let c2 = take_top(&mut b, caption_h);
-        caption(s, c2, "COLOUR");
-        let k = place(&mut b);
-        ui.knob(s, k, g::DRIVE, "DRIVE", Kind::Attenuation, C(0xfff59e0b), true, "Drive: an odd tanh colour at 2x. Zero is a bypass.");
+        let (meter, mut foot) = rail(s, ui, r, "OUT", 64.0, B_OUTPUT_CLEAR, "Click to clear the clip light");
         let (maxp, clipped) = self.sh().map(|sh| (sh.meter_max_peak.load(), sh.meter_clipped.load(Ordering::Relaxed))).unwrap_or((0.0, false));
+        s.clip_round(gfx::rect(meter), 2.0);
         self.out_meter.paint(s, &p, meter, maxp, clipped);
-        ui.add_button_region(super::widgets::Meter::readout_area(meter), B_OUTPUT_CLEAR, "Click to clear the clip light");
-        ui.add_button_region((r.0, r.1, r.2, 34.0), B_OUTPUT_CLEAR, "");
+        s.pop_clip();
+        ui.mini_value_pill(s, take_top(&mut foot, 32.0), g::OUTPUT_GAIN, "OUT", Kind::Gain, p.output, true, "Master output gain (-24 dB to +24 dB). Drag or double-click.");
+        take_top(&mut foot, 4.0);
+        let v = |i: usize| self.v(i);
+        let custom = v(g::INPUT_GAIN).abs() > 0.001
+            || v(g::OUTPUT_GAIN).abs() > 0.001
+            || v(g::AUTO_GAIN) > 0.5
+            || (v(g::GAIN_SCALE) - 100.0).abs() > 0.1
+            || (v(g::STEREO_WIDTH) - 100.0).abs() > 0.1
+            || v(g::OUTPUT_PAN).abs() > 0.1
+            || v(g::SIDE_GAIN).abs() > 0.1
+            || v(g::DRIVE) > 0.001;
+        bar_key(s, ui, foot, "I/O", self.io_open || custom, p.accent_primary, None, false, B_IO, "Master I/O: trim, output, auto gain, scale, width, pan, side and drive. Lit while any of them is in use. Key: I");
     }
 
     fn paint_keys(&self, s: &mut Scene, r: R) {
@@ -341,6 +349,172 @@ impl OpenEqEditor {
         gfx::hline(s, r.1, r.0, r.0 + r.2, C(0x55000000));
         let _ = brighter;
     }
+}
+
+/// A key on the top bar, the graph strip or a rail: lit in `accent`, `dot` for a setting in use and
+/// a caret for a key that opens a menu or a popover.
+#[allow(clippy::too_many_arguments)]
+fn bar_key(s: &mut Scene, ui: &mut Ui, r: R, label: &str, lit: bool, accent: C, dot: Option<C>, caret: bool, id: i32, tip: &str) {
+    let room = r.2 - if caret { 26.0 } else { 10.0 };
+    let shown = if gfx::text_width(label, 9.5) > room { goodlookindri_shell::text::ellipsize(label, 9.5, room) } else { label.to_string() };
+    ui.tab_pill(s, r, &shown, lit, dot, accent, id, tip);
+    if !lit && ui.hover.is_some_and(|(x, y)| gfx::inside(r, x, y)) {
+        gfx::stroke_round(s, r, 4.0, alpha(accent, 0.6), 1.0);
+    }
+    if caret {
+        self::caret(s, r, if lit { ui.p.text_bright } else { ui.p.text_dim });
+    }
+}
+
+/// The down caret of a key that opens a menu or a popover (the bundled face has no small triangle).
+fn caret(s: &mut Scene, r: R, ink: C) {
+    let (x, y) = (r.0 + r.2 - 10.0, r.1 + r.3 * 0.5);
+    s.fill_poly(vec![Point::new(x - 3.0, y - 1.5), Point::new(x + 3.0, y - 1.5), Point::new(x, y + 2.0)], ink, ink);
+}
+
+/// Keys joined in one control (Undo | Redo, A | B): label, lit, enabled, id and tip of each.
+fn segmented(s: &mut Scene, ui: &mut Ui, r: R, keys: &[(&str, bool, bool, i32, &str)]) {
+    let p = ui.p;
+    gfx::fill_round(s, r, 4.0, p.surface);
+    let w = r.2 / keys.len() as f32;
+    for (i, &(label, lit, enabled, id, tip)) in keys.iter().enumerate() {
+        let k = (r.0 + w * i as f32, r.1, w, r.3);
+        let hot = enabled && ui.hover.is_some_and(|(x, y)| gfx::inside(k, x, y));
+        if lit || hot {
+            gfx::fill_round(s, gfx::reduced(k, 2.0, 2.0), 3.0, alpha(p.accent_primary, if lit { 0.28 } else { 0.12 }));
+        }
+        if i > 0 {
+            gfx::vline(s, k.0, r.1 + 6.0, r.1 + r.3 - 6.0, p.border_subtle);
+        }
+        let ink = if lit { p.text_bright } else if enabled { p.text_std } else { alpha(p.text_dim, 0.55) };
+        gfx::text(s, k, label, 10.0, ink, Align::Centre);
+        ui.add_button_region(k, id, tip);
+    }
+    gfx::stroke_round(s, r, 4.0, p.border_subtle, 1.0);
+}
+
+/// A slim edge rail: frame, title (a click clears the peak hold, as does the meter's readout) and
+/// the meter between the title and `foot` points of controls. Returns the meter and the foot.
+fn rail(s: &mut Scene, ui: &mut Ui, r: R, title: &str, foot: f32, clear: i32, tip: &str) -> (R, R) {
+    let p = ui.p;
+    gfx::fill_round(s, r, 4.0, p.surface_alt);
+    gfx::stroke_round(s, r, 4.0, p.border_subtle, 1.0);
+    let mut b = r;
+    let head = take_top(&mut b, 16.0);
+    gfx::text(s, head, title, 8.5, p.text_dim, Align::Centre);
+    ui.add_button_region(head, clear, tip);
+    let foot = gfx::reduced(take_bottom(&mut b, foot), 2.0, 2.0);
+    let m = gfx::reduced(b, 0.0, 2.0);
+    // The meter's readout and two bars take 26 points; the caller clips its dB scale away.
+    // shortcut: METER_WIDTH (readout, bars and scale) is unused by the slim rails, drop it with widgets.rs's next change.
+    let _ = super::widgets::METER_WIDTH;
+    let meter = (m.0 + ((m.2 - 26.0) * 0.5).max(0.0), m.1, m.2.min(26.0), m.3);
+    ui.add_button_region(Meter::readout_area(meter), clear, tip);
+    (meter, foot)
+}
+
+/// A popover card. Its first region covers all of it, so no click on it reaches the graph below.
+/// Returns the body under the title row.
+fn popover(s: &mut Scene, ui: &mut Ui, r: R, title: &str, close: i32) -> R {
+    ui.add_button_region(r, B_POPOVER_BG, "");
+    let p = ui.p;
+    s.shadow_round(gfx::rect(r), 8.0, 12.0, alpha(C(0xff000000), 0.5));
+    // Opaque: the themes' popover colour lets the graph's keys show through a little.
+    gfx::fill_round(s, r, 8.0, C(p.popover_bg.0 | 0xff00_0000));
+    gfx::stroke_round(s, r, 8.0, p.border_strong, 1.0);
+    let mut b = gfx::reduced(r, 10.0, 6.0);
+    let mut head = take_top(&mut b, 26.0);
+    let x = gfx::centred(take_right(&mut head, 26.0), 22.0, 22.0);
+    gfx::text(s, head, title, 11.0, p.text_bright, Align::Left);
+    let hot = ui.hover.is_some_and(|(hx, hy)| gfx::inside(x, hx, hy));
+    if hot {
+        gfx::fill_round(s, x, 11.0, alpha(p.text_bright, 0.12));
+    }
+    gfx::text(s, x, "\u{00D7}", 14.0, if hot { p.text_bright } else { p.text_dim }, Align::Centre);
+    ui.add_button_region(x, close, "Close (Esc)");
+    take_top(&mut b, 4.0);
+    b
+}
+
+/// A choice key with its label above it, for the popovers' narrow columns.
+fn labelled_choice(s: &mut Scene, ui: &mut Ui, r: R, param: usize, label: &str, tip: &str) {
+    gfx::text(s, (r.0 + 2.0, r.1, r.2 - 2.0, 11.0), label, 8.5, ui.p.text_dim, Align::Left);
+    ui.inline_choice(s, (r.0, r.1 + 12.0, r.2, r.3 - 12.0), param, "", false, true, 0, tip);
+}
+
+fn paint_engine_popover(s: &mut Scene, ui: &mut Ui, r: R) {
+    let mut b = popover(s, ui, r, "DSP ENGINE", B_ENGINE);
+    let acc = ui.p.accent_primary;
+    // Precision and rate: two switches in the card's title row.
+    let c1 = take_top(&mut b, 34.0);
+    ui.card(s, c1, "PRECISION & RATE", acc, "");
+    let mut sw = (c1.0, c1.1 + 1.0, c1.2 - 8.0, 26.0);
+    ui.toggle(s, take_right(&mut sw, 56.0), g::ULTRA_PRECISION, "117-BIT", acc, true, "117-bit ultra-high precision: double-double filter state. Costs more CPU. Saved with the session.");
+    take_right(&mut sw, 4.0);
+    ui.toggle(s, take_right(&mut sw, 88.0), g::OVERSAMPLE2X, "2x OVERSAMPLE", acc, true, "2x oversampling: the processing runs at twice the rate. Reports its latency. Costs more CPU.");
+    take_top(&mut b, 6.0);
+    let c2 = take_top(&mut b, 72.0);
+    ui.card(s, c2, "PHASE & LINEAR PHASE", acc, "");
+    let mut row = (c2.0 + 10.0, c2.1 + 32.0, c2.2 - 20.0, 35.0);
+    let w = (row.2 - 16.0) / 3.0;
+    labelled_choice(s, ui, take_left(&mut row, w), g::LINEAR_PHASE_QUALITY, "QUALITY", "Linear-phase FIR length");
+    take_left(&mut row, 8.0);
+    labelled_choice(s, ui, take_left(&mut row, w), g::MIX_CROSSOVER, "MIX XOVER", "Mix mode: the frequency where minimum phase hands over to linear phase");
+    take_left(&mut row, 8.0);
+    labelled_choice(s, ui, row, g::DIGITAL_PLUS, "DIGITAL+", "Digital+ steps: IIR phase refinement");
+    take_top(&mut b, 6.0);
+    // FIR window and offline render: four choices in two rows, the window tightness beside them.
+    ui.card(s, b, "FIR WINDOW & OFFLINE RENDER", acc, "");
+    let mut area = (b.0 + 10.0, b.1 + 32.0, b.2 - 20.0, b.3 - 38.0);
+    let knob = take_right(&mut area, 84.0);
+    take_right(&mut area, 8.0);
+    let rh = (area.3 - 6.0) * 0.5;
+    let mut top = take_top(&mut area, rh);
+    take_top(&mut area, 6.0);
+    let mut bottom = area;
+    let wide = (top.2 - 8.0) * 0.58;
+    labelled_choice(s, ui, take_left(&mut top, wide), g::WINDOW_SHAPE, "WINDOW", "Window shape of the linear-phase FIR");
+    take_left(&mut top, 8.0);
+    labelled_choice(s, ui, top, g::IMPULSE_PADDING, "PADDING", "Impulse padding of the linear-phase FIR");
+    labelled_choice(s, ui, take_left(&mut bottom, wide), g::RENDER_QUALITY, "OFFLINE Q", "Render quality for offline bounces");
+    take_left(&mut bottom, 8.0);
+    labelled_choice(s, ui, bottom, g::RENDER_OVERSAMPLE, "OFFLINE OS", "Render oversampling for offline bounces");
+    ui.compact_knob(s, knob, g::WINDOW_PARAMETER, "TIGHTNESS", Kind::Attenuation, acc, true, "Window tightness of the linear-phase FIR, 0 to 100%");
+}
+
+/// Knobs of a popover card in equal cells, centred as a group.
+fn card_knobs(s: &mut Scene, ui: &mut Ui, card: R, knobs: &[(usize, &str, Kind, C, &str)]) {
+    let cw = (card.2 - 20.0) / 3.0;
+    let x0 = card.0 + 10.0 + (card.2 - 20.0 - cw * knobs.len() as f32) * 0.5;
+    for (i, &(param, label, kind, accent, tip)) in knobs.iter().enumerate() {
+        ui.compact_knob(s, (x0 + cw * i as f32, card.1 + 30.0, cw, card.3 - 34.0), param, label, kind, accent, true, tip);
+    }
+}
+
+fn paint_io_popover(s: &mut Scene, ui: &mut Ui, r: R) {
+    let mut b = popover(s, ui, r, "MASTER I/O", B_IO);
+    let out = ui.p.output;
+    let (width, drive) = (C(0xffa78bfa), C(0xfff59e0b));
+    let h = (b.3 - 12.0) / 3.0;
+    let c = take_top(&mut b, h);
+    ui.card(s, c, "LEVEL", out, "");
+    ui.toggle(s, (c.0 + c.2 - 92.0, c.1 + 1.0, 84.0, 26.0), g::AUTO_GAIN, "AUTO GAIN", out, true, "Auto gain: compensates the level change of the EQ curve");
+    card_knobs(s, ui, c, &[
+        (g::INPUT_GAIN, "TRIM", Kind::Gain, out, "Input trim, applied before the EQ and the analyzer (-24 dB to +24 dB)"),
+        (g::OUTPUT_GAIN, "OUTPUT", Kind::Gain, C(0xff35c6f0), "Output gain"),
+        (g::GAIN_SCALE, "SCALE", Kind::Level, C(0xff38bdf8), "Gain scale: multiplies every band's gain"),
+    ]);
+    take_top(&mut b, 6.0);
+    let c = take_top(&mut b, h);
+    ui.card(s, c, "STEREO", width, "");
+    card_knobs(s, ui, c, &[
+        (g::STEREO_WIDTH, "WIDTH", Kind::Level, width, "Stereo width"),
+        (g::OUTPUT_PAN, "PAN", Kind::Pan, C(0xff34d399), "Output balance"),
+        (g::SIDE_GAIN, "SIDE", Kind::SideDb, C(0xffec4899), "Side level"),
+    ]);
+    take_top(&mut b, 6.0);
+    ui.card(s, b, "COLOUR", drive, if b.2 >= 240.0 { "2x odd harmonic colour" } else { "" });
+    card_knobs(s, ui, b, &[(g::DRIVE, "DRIVE", Kind::Attenuation, drive, "Drive: an odd tanh colour at 2x. Zero is a bypass.")]);
 }
 
 pub const KEY_MIN: i32 = 16;

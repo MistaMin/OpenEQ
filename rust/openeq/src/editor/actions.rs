@@ -42,32 +42,25 @@ pub const B_THEME_LOAD: i32 = 24;
 pub const B_SETTINGS_CLOSE: i32 = 25;
 pub const B_SETTINGS_RESET: i32 = 26;
 pub const B_SETTINGS_RESTORE: i32 = 27;
-#[allow(dead_code)]
 pub const B_ENGINE: i32 = 28;
-#[allow(dead_code)]
 pub const B_IO: i32 = 29;
-#[allow(dead_code)]
 pub const B_BAND_ADD: i32 = 30;
-#[allow(dead_code)]
 pub const B_BAND_DEL: i32 = 31;
-#[allow(dead_code)]
 pub const B_BAND_STRIP_AREA: i32 = 32;
-#[allow(dead_code)]
+/// The background of a popover and of the inspector: takes the click, does nothing.
 pub const B_POPOVER_BG: i32 = 33;
-#[allow(dead_code)]
 pub const B_INSPECTOR_BG: i32 = 34;
 pub const B_TAB0: i32 = 100;
 pub const B_DYN_VIEW0: i32 = 110;
 pub const B_SETTING_ROW0: i32 = 200;
 pub const B_FAVOURITE0: i32 = 400;
-#[allow(dead_code)]
+/// One pill per band in the inspector's band strip: B_BAND_PILL0 + band.
 pub const B_BAND_PILL0: i32 = 500;
 // Toggles the editor handles itself.
 pub const A_DYN_D: i32 = 1;
 pub const A_LISTEN: i32 = 2;
 pub const A_SOLO_T: i32 = 3;
 pub const A_SOLO_S: i32 = 4;
-#[allow(dead_code)]
 pub const A_SPLIT_QUICK: i32 = 5;
 /// Cycle tag: a filter-type choice, which also runs ensure_cut_slope.
 pub const CYCLE_TYPE: i32 = 1;
@@ -79,6 +72,12 @@ const M_INST: i32 = 3;
 const M_FFT: i32 = 4;
 const M_CHOICE: i32 = 5;
 const M_SETTING: i32 = 6;
+const M_SOURCE: i32 = 7;
+
+/// The band of a band strip pill.
+fn band_pill(id: i32) -> Option<usize> {
+    (B_BAND_PILL0..B_BAND_PILL0 + NUM_BANDS as i32).contains(&id).then(|| (id - B_BAND_PILL0) as usize)
+}
 
 // File dialog tags.
 const F_LOAD_PRESET: u32 = 1;
@@ -567,26 +566,12 @@ impl OpenEqEditor {
             let v = 60.0 + 30.0 * i as f32;
             rg.item_full(30 + i, format!("{} dB", v as i32), true, (cur.range_db - v).abs() < 0.5);
         }
-        let choice = |names: &[&str], base: i32, cur: i32| {
-            let mut m = Menu::default();
-            for (i, n) in names.iter().enumerate() {
-                m.item_full(base + i as i32, *n, true, i as i32 == cur);
-            }
-            m
-        };
-        let wp = self.v(g::WINDOW_PARAMETER);
-        let mut tight = Menu::default();
-        for (i, n) in ["None", "25%", "50%", "75%", "Full"].iter().enumerate() {
-            tight.item_full(110 + i as i32, *n, true, (wp - 0.25 * i as f32).abs() < 0.01);
-        }
+        // The FIR and offline render settings live in the Engine popover.
         let mut m = Menu::default();
-        m.sub("Resolution", res).sub("Speed", sp).sub("Range", rg).separator();
-        m.sub("Window shape (FIR)", choice(&["Blackman-Harris", "Kaiser", "Hann", "Hamming", "Blackman", "Rectangular"], 100, self.v(g::WINDOW_SHAPE) as i32));
-        m.sub("Window tightness", tight);
-        m.sub("Render quality (offline)", choice(&["Realtime", "Low", "Medium", "High", "Maximum"], 120, self.v(g::RENDER_QUALITY) as i32));
-        m.sub("Render oversampling (offline)", choice(&["Realtime", "Off", "2x"], 130, self.v(g::RENDER_OVERSAMPLE) as i32));
-        m.sub("Impulse padding", choice(&["Short", "Normal", "Full"], 140, self.v(g::IMPULSE_PADDING) as i32));
-        m.sub("Digital+ steps (IIR phase)", choice(&["Off", "1", "2", "3", "4"], 150, self.v(g::DIGITAL_PLUS) as i32));
+        m.sub("Resolution", res).sub("Speed", sp).sub("Range", rg);
+        if self.sh().is_some_and(|s| s.display_tilt.load().abs() > 1.0e-3) {
+            m.separator().item(40, "Reset Display Tilt");
+        }
         let (x, y) = self.below(B_FFT);
         self.open_menu(m, x, y, M_FFT);
     }
@@ -597,15 +582,24 @@ impl OpenEqEditor {
             10..=13 => s.resolution = id - 10,
             20..=22 => s.speed = id - 20,
             30..=32 => s.range_db = 60.0 + 30.0 * (id - 30) as f32,
-            100..=105 => self.set_param(g::WINDOW_SHAPE, (id - 100) as f32),
-            110..=114 => self.set_param(g::WINDOW_PARAMETER, 0.25 * (id - 110) as f32),
-            120..=124 => self.set_param(g::RENDER_QUALITY, (id - 120) as f32),
-            130..=132 => self.set_param(g::RENDER_OVERSAMPLE, (id - 130) as f32),
-            140..=142 => self.set_param(g::IMPULSE_PADDING, (id - 140) as f32),
-            150..=154 => self.set_param(g::DIGITAL_PLUS, (id - 150) as f32),
+            40 => {
+                if let Some(sh) = self.sh() {
+                    sh.set_display_tilt(0.0);
+                }
+            }
             _ => {}
         }
         super::spectrum::set_display_settings(s);
+    }
+
+    fn open_source_menu(&mut self) {
+        let cur = self.sh().map(|s| s.spectrum_source.load(Ordering::Relaxed)).unwrap_or(0);
+        let mut m = Menu::default();
+        for (i, n) in ["Post", "Pre", "Sidechain", "Waterfall", "Spectrogram", "3D Spectrogram"].iter().enumerate() {
+            m.item_full(i as i32, *n, true, i as i32 == cur);
+        }
+        let (x, y) = self.below(B_SOURCE);
+        self.open_menu(m, x, y, M_SOURCE);
     }
 
     /// A choice key's menu (CycleButton): the choices of `param`, the filter types grouped.
@@ -641,6 +635,11 @@ impl OpenEqEditor {
             M_FFT => self.fft_choice(id),
             M_CHOICE => self.choice_choice(id),
             M_SETTING => self.setting_choice(id),
+            M_SOURCE => {
+                if let Some(sh) = self.sh() {
+                    sh.set_spectrum_source(id);
+                }
+            }
             _ => {}
         }
     }
@@ -742,10 +741,18 @@ impl OpenEqEditor {
                 }
             }
             B_PRESET => self.open_preset_menu(),
-            B_SOURCE => {
-                if let Some(sh) = self.sh() {
-                    let n = (sh.spectrum_source.load(Ordering::Relaxed) + 1) % 6;
-                    sh.set_spectrum_source(n);
+            B_SOURCE => self.open_source_menu(),
+            B_ENGINE => self.toggle_popover(true),
+            B_IO => self.toggle_popover(false),
+            B_POPOVER_BG | B_INSPECTOR_BG => {}
+            B_BAND_ADD => self.add_band(),
+            B_BAND_DEL => {
+                let b = self.graph.selected;
+                if controller::is_band_used(&self.values, b) {
+                    let e = controller::remove_bands(&self.values, &[b]);
+                    self.apply_batch("Remove Band", e);
+                    let next = (0..NUM_BANDS).find(|&i| controller::is_band_used(&self.values, i)).unwrap_or(0);
+                    self.select_band(next);
                 }
             }
             B_RANGE => {
@@ -812,8 +819,40 @@ impl OpenEqEditor {
                 settings::set_favourite_types(&f);
             }
             i if (B_SETTING_ROW0..B_FAVOURITE0).contains(&i) => self.setting_click((i - B_SETTING_ROW0) as usize, x),
-            _ => {}
+            _ => {
+                if let Some(b) = band_pill(id) {
+                    self.select_band(b);
+                }
+            }
         }
+    }
+
+    /// The Engine (`engine`) or Master I/O popover: opens it and closes the other, or closes it.
+    fn toggle_popover(&mut self, engine: bool) {
+        let open = if engine { !self.engine_open } else { !self.io_open };
+        self.engine_open = engine && open;
+        self.io_open = !engine && open;
+    }
+
+    /// Shows the first free band slot and selects it.
+    fn add_band(&mut self) {
+        if let Some(slot) = controller::find_free_band_slot(&self.values) {
+            self.begin_edit("Add Band");
+            self.set_recorded(bp(slot, bk::ACTIVE), 1.0);
+            self.set_recorded(bp(slot, bk::SHOWN), 1.0);
+            self.end_edit();
+            self.select_band(slot);
+        }
+    }
+
+    /// How far the band strip scrolls: until its rightmost pill meets the strip's right edge. A strip
+    /// that leaves scrolled-out pills unregistered gets one wheel step more, so it never sticks.
+    fn band_strip_max(&self) -> f32 {
+        let Some(strip) = self.regions.iter().find(|r| r.hit == Hit::Button(B_BAND_STRIP_AREA)).map(|r| r.rect) else { return 0.0 };
+        let pills: Vec<_> = self.regions.iter().filter(|r| matches!(r.hit, Hit::Button(id) if band_pill(id).is_some())).map(|r| r.rect).collect();
+        let right = pills.iter().map(|p| p.0 + p.2).fold(strip.0, f32::max);
+        let slack = if pills.len() < panels::used_bands(self).len() { 40.0 } else { 0.0 };
+        (self.band_strip_scroll + right - (strip.0 + strip.2)).max(0.0) + slack
     }
 
     fn step_band(&mut self, dir: i32) {
@@ -858,6 +897,13 @@ impl OpenEqEditor {
                 let cur = self.v(g::SPLIT_SOLO);
                 self.set_param(g::SPLIT_SOLO, if cur == which { 0.0 } else { which });
             }
+            A_SPLIT_QUICK => {
+                let on = self.v(bp(b, bk::SPLIT_ON)) > 0.5;
+                self.toggle_recorded(bp(b, bk::SPLIT_ON), "Toggle Split");
+                if !on {
+                    self.set_tab(Tab::Split);
+                }
+            }
             _ => {}
         }
     }
@@ -879,15 +925,7 @@ impl OpenEqEditor {
         let card = self.list_card_at(x, y);
         if clicks >= 2 {
             match card {
-                None => {
-                    if let Some(slot) = controller::find_free_band_slot(&self.values) {
-                        self.begin_edit("Add Band");
-                        self.set_recorded(bp(slot, bk::ACTIVE), 1.0);
-                        self.set_recorded(bp(slot, bk::SHOWN), 1.0);
-                        self.end_edit();
-                        self.select_band(slot);
-                    }
-                }
+                None => self.add_band(),
                 Some(k) => {
                     let i = used[k];
                     self.select_band(i);
@@ -955,6 +993,15 @@ impl OpenEqEditor {
             return;
         }
         let region = self.region_at(x, y);
+        if self.engine_open || self.io_open {
+            // A click outside the open popover (and off its own keys) closes it, and still acts.
+            let l = self.layout();
+            let on_popover = [l.engine_popover, l.io_popover].into_iter().flatten().any(|p| super::gfx::inside(p, x, y));
+            if !on_popover && !matches!(region.as_ref().map(|r| &r.hit), Some(Hit::Button(B_POPOVER_BG | B_ENGINE | B_IO))) {
+                self.engine_open = false;
+                self.io_open = false;
+            }
+        }
         if self.settings_open && !matches!(region, Some(widgets::Region { hit: Hit::Button(_), .. })) {
             return;
         }
@@ -976,6 +1023,11 @@ impl OpenEqEditor {
                             self.own_host.context_menu(*param, x * s, y * s);
                         }
                     }
+                    Hit::Button(id) => {
+                        if let Some(b) = band_pill(*id) {
+                            self.open_band_menu(b, x, y);
+                        }
+                    }
                     _ => {}
                 }
                 return;
@@ -993,7 +1045,10 @@ impl OpenEqEditor {
                         self.pressed = None;
                         if settings::knob_double_click_action() == 1 {
                             let text = widgets::format(kind, self.v(param));
-                            self.open_text(r.rect, text, PARAMS[param].name, TextFor::Knob { param, kind });
+                            // A rail's value pill is narrower than a typed value: widen the field, in the window.
+                            let w = r.rect.2.max(72.0);
+                            let fx = (r.rect.0 + (r.rect.2 - w) * 0.5).clamp(0.0, (self.width - w).max(0.0));
+                            self.open_text((fx, r.rect.1, w, r.rect.3), text, PARAMS[param].name, TextFor::Knob { param, kind });
                         } else {
                             self.reset_knob(param);
                         }
@@ -1076,7 +1131,8 @@ impl OpenEqEditor {
         let mods = self.modifiers;
         if self.graph_drag {
             self.with_graph(|gr, ctx, _| gr.mouse_drag(ctx, x, y, mods));
-        } else if super::gfx::inside(self.layout().plot, x, y) {
+        } else if super::gfx::inside(self.layout().plot, x, y) && self.region_at(x, y).is_none() {
+            // Popovers, the inspector and the graph's keys hide the graph's hover under them.
             self.graph.mouse_move(x, y);
         } else {
             self.graph.mouse_exit();
@@ -1131,6 +1187,20 @@ impl OpenEqEditor {
                     let max = (span - self.list_body().2).max(0.0);
                     self.list_scroll = (self.list_scroll - dy * 40.0).clamp(0.0, max);
                 }
+                Hit::Button(id) if id == B_BAND_STRIP_AREA || band_pill(id).is_some() => {
+                    self.band_strip_scroll = (self.band_strip_scroll - dy * 40.0).clamp(0.0, self.band_strip_max());
+                }
+                Hit::Button(B_SOURCE) => {
+                    // One view per wheel notch; a trackpad's small steps add up to one.
+                    self.source_wheel += dy;
+                    if self.source_wheel.abs() >= 1.0 {
+                        let step = if self.source_wheel > 0.0 { -1 } else { 1 };
+                        self.source_wheel = 0.0;
+                        if let Some(sh) = self.sh() {
+                            sh.set_spectrum_source((sh.spectrum_source.load(Ordering::Relaxed) + step).rem_euclid(6));
+                        }
+                    }
+                }
                 _ => {}
             }
             return;
@@ -1152,7 +1222,10 @@ impl OpenEqEditor {
             if self.alert.take().is_some() || std::mem::take(&mut self.settings_open) {
                 return true;
             }
-            return false;
+            let open = self.engine_open || self.io_open;
+            self.engine_open = false;
+            self.io_open = false;
+            return open;
         }
         let mods = self.modifiers;
         let ch = match key {
@@ -1173,7 +1246,10 @@ impl OpenEqEditor {
                 self.inspector_moved = if self.inspector_moved.is_some() { None } else { Some((self.layout().graph_bounds.0 + 12.0, 80.0)) };
             }
             Key::Char('r') => self.inspector_moved = None,
-            Key::Char(c @ '1'..='4') => self.set_tab([Tab::Eq, Tab::Dyn, Tab::Split, Tab::Spec][(c as u8 - b'1') as usize]),
+            Key::Char(c @ '1'..='5') => self.set_tab([Tab::Eq, Tab::Dyn, Tab::Split, Tab::Spec, Tab::List][(c as u8 - b'1') as usize]),
+            Key::Char('e') => self.toggle_popover(true),
+            Key::Char('i') => self.toggle_popover(false),
+            Key::Char('k') => self.keys_visible = !self.keys_visible,
             Key::Left => self.step_band(-1),
             Key::Right => self.step_band(1),
             _ => return false,
@@ -1243,5 +1319,118 @@ impl OpenEqEditor {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{gfx::R, view::BAR_H};
+    use super::*;
+    use openplugin::core::editor::EditorHost;
+    use openplugin::core::Editor;
+    use openplugin::dri::goodlookindri::scene::Scene;
+    use openplugin::prelude::Plugin;
+
+    /// An unbound editor `w` points wide, painted once so its regions exist.
+    fn editor(w: f32) -> OpenEqEditor {
+        let mut ed = OpenEqEditor::new(EditorHost::detached());
+        ed.gui_scale = 1.0;
+        (ed.width, ed.height) = (w, 860.0);
+        ed.paint(&mut Scene::new());
+        ed
+    }
+
+    fn button_rect(ed: &OpenEqEditor, id: i32) -> R {
+        ed.regions.iter().find(|r| r.hit == Hit::Button(id)).map(|r| r.rect).expect("painted")
+    }
+
+    #[test]
+    fn top_bar_fits_in_one_row_with_room_to_spare() {
+        for w in [1100.0, 1300.0, 1500.0, 1900.0] {
+            let ed = editor(w);
+            let mut bar: Vec<R> = ed.regions.iter().map(|r| r.rect).filter(|r| r.1 < BAR_H).collect();
+            bar.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for k in bar.windows(2) {
+                assert!(k[0].0 + k[0].2 <= k[1].0 + 0.01, "{w}: {:?} overlaps {:?}", k[0], k[1]);
+            }
+            assert!(bar.iter().all(|r| r.0 >= 0.0 && r.0 + r.2 <= w && r.1 + r.3 <= BAR_H), "{w}: outside the bar");
+            let (inst, undo) = (button_rect(&ed, B_INST), button_rect(&ed, B_UNDO));
+            let (engine, mon) = (button_rect(&ed, B_ENGINE), button_rect(&ed, B_MONITOR));
+            assert!(undo.0 - (inst.0 + inst.2) >= 16.0, "{w}: no room left of Undo");
+            assert!(mon.0 - (engine.0 + engine.2) >= 16.0, "{w}: no room right of Engine");
+        }
+    }
+
+    #[test]
+    fn popover_keys_swap_and_escape_closes() {
+        let mut ed = editor(1100.0);
+        assert!(ed.on_key(Key::Char('e')) && ed.is_engine_open());
+        ed.on_key(Key::Char('i'));
+        assert!(ed.is_io_open() && !ed.is_engine_open());
+        assert!(ed.on_key(Key::Escape) && !ed.is_io_open() && !ed.is_engine_open());
+        assert!(!ed.on_key(Key::Escape), "nothing left to close");
+    }
+
+    #[test]
+    fn popover_keeps_its_clicks_and_an_outside_click_closes_it() {
+        let mut ed = editor(1100.0);
+        ed.button(B_ENGINE, 0.0, 0.0, 1);
+        ed.paint(&mut Scene::new());
+        let pop = ed.layout().engine_popover.expect("open");
+        // The margin under the cards: the popover's background.
+        let (x, y) = (pop.0 + 4.0, pop.1 + pop.3 - 3.0);
+        ed.on_mouse_down(x, y, 1, false);
+        ed.on_mouse_up(x, y);
+        assert!(ed.is_engine_open() && !ed.graph_drag);
+        let (x, y) = ed.button_center(B_INPUT_CLEAR).expect("input rail");
+        ed.on_mouse_down(x, y, 1, false);
+        ed.on_mouse_up(x, y);
+        assert!(!ed.is_engine_open());
+    }
+
+    #[test]
+    fn band_buttons_add_then_remove_the_selected_band() {
+        assert_eq!(band_pill(B_BAND_PILL0 + 3), Some(3));
+        assert_eq!(band_pill(B_BAND_PILL0 + NUM_BANDS as i32), None);
+        let mut ed = editor(1100.0);
+        let before = panels::used_bands(&ed).len();
+        ed.button(B_BAND_ADD, 0.0, 0.0, 1);
+        let added = ed.selected_band();
+        assert!(controller::is_band_used(&ed.values, added));
+        assert_eq!(panels::used_bands(&ed).len(), before + 1);
+        ed.button(B_BAND_DEL, 0.0, 0.0, 1);
+        assert!(!controller::is_band_used(&ed.values, added));
+        assert_eq!(panels::used_bands(&ed).len(), before);
+        assert!(before == 0 || controller::is_band_used(&ed.values, ed.selected_band()));
+    }
+
+    #[test]
+    fn keys_pick_tabs_and_show_the_keyboard() {
+        let mut ed = editor(1100.0);
+        ed.on_key(Key::Char('5'));
+        assert_eq!(ed.current_tab(), Tab::List);
+        ed.on_key(Key::Char('2'));
+        assert_eq!(ed.current_tab(), Tab::Dyn);
+        assert!(ed.layout().keys.is_none());
+        ed.on_key(Key::Char('k'));
+        assert!(ed.is_keys_visible() && ed.layout().keys.is_some());
+    }
+
+    #[test]
+    fn source_key_wheel_steps_one_view_per_notch() {
+        let plugin = crate::OpenEQ::default();
+        let mut ed = editor(1100.0);
+        ed.bind(plugin.editor_state());
+        ed.paint(&mut Scene::new());
+        let (x, y) = ed.button_center(B_SOURCE).expect("graph keys");
+        let source = |ed: &OpenEqEditor| ed.sh().expect("bound").spectrum_source.load(Ordering::Relaxed);
+        let start = source(&ed);
+        ed.on_wheel(x, y, -0.6);
+        assert_eq!(source(&ed), start, "a trackpad's small step waits for more");
+        ed.on_wheel(x, y, -0.6);
+        assert_eq!(source(&ed), (start + 1) % 6);
+        ed.on_wheel(x, y, 1.0);
+        ed.on_wheel(x, y, 1.0);
+        assert_eq!(source(&ed), (start + 5) % 6, "wraps past the first view");
     }
 }
