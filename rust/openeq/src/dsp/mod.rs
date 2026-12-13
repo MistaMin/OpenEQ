@@ -5,6 +5,7 @@ pub mod complex;
 pub mod dynamics;
 pub mod eq_band;
 pub mod fft;
+pub mod halfband;
 pub mod filter_design;
 pub mod linear_phase;
 pub mod resonance;

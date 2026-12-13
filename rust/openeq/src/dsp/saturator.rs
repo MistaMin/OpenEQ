@@ -1,12 +1,12 @@
 //! Optional output colour (port of Source/Saturator.h): an odd tanh with unity small-signal gain,
 //! run at 2x. Drive 0 is a bypass. The 2x filters are the SDK's minimum-phase half-band.
 
-use openplugin::dsp::MinPhaseHalfband;
+use super::halfband::Halfband;
 
 #[derive(Default)]
 pub struct Saturator {
-    up: [Option<MinPhaseHalfband>; 2],
-    down: [Option<MinPhaseHalfband>; 2],
+    up: [Option<Halfband>; 2],
+    down: [Option<Halfband>; 2],
     over: Vec<f32>,
     latency: usize,
 }
@@ -15,7 +15,7 @@ impl Saturator {
     /// Allocates.
     pub fn prepare(&mut self, sample_rate: f64, max_block: usize) {
         let sr = if sample_rate > 0.0 { sample_rate } else { 44100.0 };
-        let design = || MinPhaseHalfband::design(sr, 0.45 * sr, 80.0).ok();
+        let design = || Halfband::design(sr, 0.45 * sr, 80.0);
         self.up = [design(), design()];
         self.down = [design(), design()];
         self.over = vec![0.0; 2 * max_block.max(1)];

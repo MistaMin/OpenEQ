@@ -111,6 +111,8 @@ pub struct ResonanceEngine {
     wanted: [Vec<f32>; 2],
     reduction: [Vec<f32>; 2],
     spectrum: [Vec<Cf>; 4],
+    /// Time-domain frame for and from the transforms.
+    frame: Vec<Cf>,
     focus_weight: Vec<f32>,
     focus_cached: [Focus; MAX_FOCUS],
     focus_cached_count: i32,
@@ -145,6 +147,7 @@ impl Default for ResonanceEngine {
             wanted: Default::default(),
             reduction: Default::default(),
             spectrum: Default::default(),
+            frame: Vec::new(),
             focus_weight: Vec::new(),
             focus_cached: [Focus::default(); MAX_FOCUS],
             focus_cached_count: -1,
@@ -195,6 +198,7 @@ impl ResonanceEngine {
         for s in self.spectrum.iter_mut() {
             *s = vec![Cf::default(); n];
         }
+        self.frame = vec![Cf::default(); n];
         self.focus_weight = vec![1.0; bins];
         self.focus_cached = [Focus::default(); MAX_FOCUS];
         self.focus_cached_count = -1;
@@ -268,9 +272,12 @@ impl ResonanceEngine {
         }
         let stereo = right.is_some();
         let keyed = side_left.is_some();
-        let fs = self.fft_size as i64;
+        // The rings and the hop are powers of two and `seen` is never negative: masking is `%`
+        // without a 64-bit division per sample.
+        let fmask = self.fft_size as i64 - 1;
+        let hmask = self.hop as i64 - 1;
         for i in 0..n {
-            let slot = (self.seen % fs) as usize;
+            let slot = (self.seen & fmask) as usize;
             self.input[0][slot] = left[i];
             if let Some(r) = right.as_deref() {
                 self.input[1][slot] = r[i];
@@ -282,7 +289,7 @@ impl ResonanceEngine {
                 _ => 0.0,
             };
             self.seen += 1;
-            if self.seen % self.hop as i64 == 0 {
+            if self.seen & hmask == 0 {
                 self.process_frame(stereo, keyed, s);
             }
             let emit = self.seen - 1 - self.latency_samples() as i64;
@@ -324,63 +331,75 @@ impl ResonanceEngine {
         let centre = s.centre_hz.clamp(20.0, 20000.0);
         let spread = 2f64.powf(0.5 * (0.4 + (0.03 - 0.4) * sharpness as f64)) - 1.0;
 
+        // Slices bound once, so the per-bin loops neither reload each buffer from `self` nor check
+        // every index; prefix[k + 1] = prefix[k] + x becomes a running sum from prefix[0] = 0.0.
+        let (primed, scale, coef, rate) = (self.detector_primed, self.magnitude_scale, self.detector_coef, self.sample_rate);
+        let (lows, highs, focus) = (&self.envelope_low[..bins], &self.envelope_high[..bins], &self.focus_weight[..bins]);
+        let (prefix, scratch) = (&mut self.prefix[..bins + 1], &mut self.scratch[..bins]);
+        prefix[0] = 0.0;
         for ch in 0..channels {
-            let spec_idx = if keyed { 2 + ch } else { ch };
-            self.prefix[0] = 0.0;
-            for k in 0..bins {
-                let mag = self.spectrum[spec_idx][k].norm() * self.magnitude_scale;
+            let spectrum = &self.spectrum[if keyed { 2 + ch } else { ch }][..bins];
+            let detector = &mut self.detector[ch][..bins];
+            let level_db = &mut self.level_db[ch][..bins];
+            let wanted = &mut self.wanted[ch][..bins];
+            let mut sum = 0.0f64;
+            for (((x, p), level), next) in spectrum.iter().zip(detector.iter_mut()).zip(level_db.iter_mut()).zip(&mut prefix[1..]) {
+                let mag = x.norm() * scale;
                 let instant = mag * mag;
-                let p = &mut self.detector[ch][k];
-                *p = if self.detector_primed { instant + (*p - instant) * self.detector_coef } else { instant };
-                self.level_db[ch][k] = 10.0 * (*p + 1.0e-20).log10();
-                self.prefix[k + 1] = self.prefix[k] + self.level_db[ch][k] as f64;
+                *p = if primed { instant + (*p - instant) * coef } else { instant };
+                *level = 10.0 * (*p + 1.0e-20).log10();
+                sum += *level as f64;
+                *next = sum;
             }
             for k in 1..bins {
-                let (lo, hi) = (self.envelope_low[k], self.envelope_high[k]);
-                self.scratch[k] = ((self.prefix[hi + 1] - self.prefix[lo]) / (hi - lo + 1) as f64) as f32;
+                let (lo, hi) = (lows[k], highs[k]);
+                scratch[k] = ((prefix[hi + 1] - prefix[lo]) / (hi - lo + 1) as f64) as f32;
             }
-            self.scratch[0] = self.scratch[1];
-            self.prefix[0] = 0.0;
-            for k in 0..bins {
-                self.prefix[k + 1] = self.prefix[k] + self.level_db[ch][k].min(self.scratch[k] + 2.0) as f64;
+            scratch[0] = scratch[1];
+            let mut sum = 0.0f64;
+            for ((level, envelope), next) in level_db.iter().zip(scratch.iter()).zip(&mut prefix[1..]) {
+                sum += level.min(*envelope + 2.0) as f64;
+                *next = sum;
             }
-            self.wanted[ch][0] = 0.0;
+            wanted[0] = 0.0;
             for k in 1..bins {
-                let (lo, hi) = (self.envelope_low[k], self.envelope_high[k]);
-                let surroundings = ((self.prefix[hi + 1] - self.prefix[lo]) / (hi - lo + 1) as f64) as f32;
-                let level = self.level_db[ch][k];
+                let (lo, hi) = (lows[k], highs[k]);
+                let surroundings = ((prefix[hi + 1] - prefix[lo]) / (hi - lo + 1) as f64) as f32;
+                let level = level_db[k];
                 let excess = level - surroundings - knee;
                 let mut cut = 0.0f32;
                 if excess > 0.0 && depth > 0.0 {
                     cut = if s.hard { 40f32.min(ratio * excess) } else { ceiling * (ratio * excess / ceiling).tanh() };
-                    let hz = (k as f64 * self.sample_rate / n as f64) as f32;
+                    let hz = (k as f64 * rate / n as f64) as f32;
                     let distance = (hz.max(1.0) / centre).log2().abs();
                     let region = if distance <= half_width { 1.0 } else { (1.0 - (distance - half_width) * 2.0).max(0.0) };
                     let audible = ((level - s.floor_db) * 0.1).clamp(0.0, 1.0);
-                    cut = 40f32.min(cut * region * audible * self.focus_weight[k]);
+                    cut = 40f32.min(cut * region * audible * focus[k]);
                 }
-                self.wanted[ch][k] = cut;
+                wanted[k] = cut;
             }
-            self.prefix[0] = 0.0;
-            for k in 0..bins {
-                self.prefix[k + 1] = self.prefix[k] + self.wanted[ch][k] as f64;
+            let mut sum = 0.0f64;
+            for (w, next) in wanted.iter().zip(&mut prefix[1..]) {
+                sum += *w as f64;
+                *next = sum;
             }
             for k in 1..bins {
                 let reach = ((k as f64 * spread).round() as i64).max(1) as usize;
                 let lo = k.saturating_sub(reach).max(1);
                 let hi = (bins - 1).min(k + reach);
-                self.scratch[k] = ((self.prefix[hi + 1] - self.prefix[lo]) / (hi - lo + 1) as f64) as f32;
+                scratch[k] = ((prefix[hi + 1] - prefix[lo]) / (hi - lo + 1) as f64) as f32;
             }
-            self.wanted[ch][1..bins].copy_from_slice(&self.scratch[1..bins]);
+            wanted[1..].copy_from_slice(&scratch[1..]);
         }
         self.detector_primed = true;
 
         if stereo && s.link > 0.0 {
             let link = s.link.min(1.0);
-            for k in 1..bins {
-                let deeper = self.wanted[0][k].max(self.wanted[1][k]);
-                self.wanted[0][k] += (deeper - self.wanted[0][k]) * link;
-                self.wanted[1][k] += (deeper - self.wanted[1][k]) * link;
+            let [w0, w1] = &mut self.wanted;
+            for (a, b) in w0[1..bins].iter_mut().zip(&mut w1[1..bins]) {
+                let deeper = a.max(*b);
+                *a += (deeper - *a) * link;
+                *b += (deeper - *b) * link;
             }
         }
 
@@ -390,23 +409,39 @@ impl ResonanceEngine {
         let rc = (-self.hop_seconds / release_s).exp();
         let mix = s.mix.clamp(0.0, 1.0);
         let mut shown = [0.0f32; DISPLAY_BANDS];
+        let bin_band = &self.bin_band[..bins];
         for ch in 0..channels {
+            let (wanted, reduction, spec) = (&self.wanted[ch][..bins], &mut self.reduction[ch][..bins], &mut self.spectrum[ch][..n]);
+            // The band being maxed stays in a register while consecutive bins share it (the same
+            // max sequence, without a store-to-load round trip per bin).
+            let (mut open, mut peak) = (-1i32, 0.0f32);
             for k in 0..bins {
-                let target = self.wanted[ch][k];
-                let cur = &mut self.reduction[ch][k];
+                let target = wanted[k];
+                let cur = &mut reduction[k];
                 let c = if target > *cur { ac } else { rc };
                 *cur = target + (*cur - target) * c;
                 let cut_gain = (-0.115_129_255 * *cur).exp();
                 let gain = if s.delta { 1.0 - cut_gain } else { 1.0 + (cut_gain - 1.0) * mix };
-                let spec = &mut self.spectrum[ch];
                 spec[k] *= gain;
                 if k > 0 && k < n / 2 {
                     spec[n - k] = spec[k].conj();
                 }
-                let band = self.bin_band[k];
-                if band >= 0 {
-                    shown[band as usize] = shown[band as usize].max(*cur);
+                let band = bin_band[k];
+                if band != open {
+                    if open >= 0 {
+                        shown[open as usize] = peak;
+                    }
+                    open = band;
+                    if band >= 0 {
+                        peak = shown[band as usize];
+                    }
                 }
+                if band >= 0 {
+                    peak = peak.max(*cur);
+                }
+            }
+            if open >= 0 {
+                shown[open as usize] = peak;
             }
         }
         if mid_side {
@@ -463,31 +498,49 @@ impl ResonanceEngine {
     fn analyse(&mut self, ch: usize) {
         let n = self.fft_size;
         let start = self.seen - n as i64;
-        let spec = &mut self.spectrum[ch];
-        for i in 0..n {
-            let t = start + i as i64;
-            let s = if t >= 0 { self.input[ch][(t % n as i64) as usize] } else { 0.0 };
-            spec[i] = Cf::new(s * self.window[i], 0.0);
+        let hop = self.hop;
+        // Frames start on a hop and the ring is whole hops long, so each hop of the frame is one
+        // contiguous run of the ring, wholly before the stream started or wholly after.
+        debug_assert_eq!(start % hop as i64, 0);
+        let input = &self.input[ch][..n];
+        for ((frame, window), c) in self.frame[..n].chunks_exact_mut(hop).zip(self.window[..n].chunks_exact(hop)).zip(0..) {
+            let t = start + (c * hop) as i64;
+            if t < 0 {
+                for (f, &w) in frame.iter_mut().zip(window) {
+                    *f = Cf::new(0.0 * w, 0.0);
+                }
+            } else {
+                let p = (t & (n as i64 - 1)) as usize;
+                for ((f, &w), &x) in frame.iter_mut().zip(window).zip(&input[p..p + hop]) {
+                    *f = Cf::new(x * w, 0.0);
+                }
+            }
         }
         if let Some(fft) = self.transform.as_mut() {
-            fft.forward(spec);
+            fft.forward_into(&self.frame, &mut self.spectrum[ch]);
         }
     }
 
     fn add_frame(&mut self, ch: usize) {
         let n = self.fft_size;
-        if let Some(fft) = self.transform.as_mut() {
-            fft.inverse(&mut self.spectrum[ch]);
-        }
+        let Some(fft) = self.transform.as_mut() else { return };
+        fft.inverse_unscaled_into(&self.spectrum[ch], &mut self.frame);
+        let unscale = fft.inverse_scale();
         let frame_start = self.seen - n as i64;
-        let ring_size = self.output[ch].len() as i64;
-        let hop = self.hop as i64;
-        for i in 0..n {
-            let t = frame_start + i as i64;
+        let hop = self.hop;
+        // As in `analyse`: whole hops, each contiguous in the ring, so hop_scale runs from its start.
+        debug_assert_eq!(frame_start % hop as i64, 0);
+        let output = &mut self.output[ch];
+        let ring_mask = output.len() as i64 - 1;
+        for ((frame, window), c) in self.frame[..n].chunks_exact(hop).zip(self.window[..n].chunks_exact(hop)).zip(0..) {
+            let t = frame_start + (c * hop) as i64;
             if t < 0 {
                 continue;
             }
-            self.output[ch][(t % ring_size) as usize] += self.spectrum[ch][i].re * self.window[i] * self.hop_scale[(t % hop) as usize];
+            let p = (t & ring_mask) as usize;
+            for (((o, f), &w), &h) in output[p..p + hop].iter_mut().zip(frame).zip(window).zip(&self.hop_scale[..hop]) {
+                *o += f.re * unscale * w * h;
+            }
         }
     }
 
@@ -496,7 +549,7 @@ impl ResonanceEngine {
             return 0.0;
         }
         let ring = &mut self.output[ch];
-        let idx = (t % ring.len() as i64) as usize;
+        let idx = (t & (ring.len() as i64 - 1)) as usize;
         let s = ring[idx];
         ring[idx] = 0.0;
         s

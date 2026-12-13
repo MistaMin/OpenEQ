@@ -169,10 +169,13 @@ impl SplitSeparator {
             return;
         }
         let stereo = in_right.is_some();
-        let fs = self.fft_size as i64;
+        // The rings and the hop are powers of two and `seen` is never negative: masking is `%`
+        // without a 64-bit division per sample.
+        let fmask = self.fft_size as i64 - 1;
+        let hmask = self.hop as i64 - 1;
         let dmask = self.delay_size as i64 - 1;
         for i in 0..n {
-            let ii = (self.seen % fs) as usize;
+            let ii = (self.seen & fmask) as usize;
             let di = (self.seen & dmask) as usize;
             self.input[0][ii] = in_left[i];
             self.delay[0][di] = in_left[i];
@@ -181,7 +184,7 @@ impl SplitSeparator {
                 self.delay[1][di] = r[i];
             }
             self.seen += 1;
-            if self.seen % self.hop as i64 == 0 {
+            if self.seen & hmask == 0 {
                 self.synthesise(stereo, settings);
             }
             let emit = self.seen - 1 - self.latency as i64;
@@ -206,37 +209,47 @@ impl SplitSeparator {
             self.analyse(1, newest);
         }
         let bins = self.bins;
-        for b in 0..bins {
-            let mut p = self.spectra[0][newest][b].norm_sqr();
-            if stereo {
-                p += self.spectra[1][newest][b].norm_sqr();
+        let (left, right, mags) = (&self.spectra[0][newest][..bins], &self.spectra[1][newest][..bins], &mut self.magnitudes[newest][..bins]);
+        if stereo {
+            for ((m, a), b) in mags.iter_mut().zip(left).zip(right) {
+                *m = (a.norm_sqr() + b.norm_sqr()).sqrt();
             }
-            self.magnitudes[newest][b] = p.sqrt();
+        } else {
+            for (m, a) in mags.iter_mut().zip(left) {
+                *m = a.norm_sqr().sqrt();
+            }
         }
         let centre = (newest + TIME_FRAMES - FUTURE_FRAMES) % TIME_FRAMES;
         let bias = 2f32.powf((s.separation.clamp(0.0, 1.0) - 0.5) * 6.0) * s.source_scale.max(0.1);
         let bias2 = bias * bias;
-        let half = (FREQUENCY_SPAN / 2) as i64;
-        for i in -half..bins as i64 + half {
-            let mut idx = i;
-            if idx < 0 {
-                idx = -idx;
-            }
-            if idx >= bins as i64 {
-                idx = 2 * (bins as i64 - 1) - idx;
-            }
-            self.mirrored[(i + half) as usize] = self.magnitudes[centre][idx as usize];
+        // The centre frame with `half` bins reflected about each end.
+        let half = FREQUENCY_SPAN / 2;
+        let (src, mirrored) = (&self.magnitudes[centre][..bins], &mut self.mirrored[..bins + 2 * half]);
+        mirrored[half..half + bins].copy_from_slice(src);
+        for j in 0..half {
+            mirrored[j] = src[half - j];
+            mirrored[half + bins + j] = src[bins - 2 - j];
         }
         let mut start = 0;
         while start < bins {
             let count = TILE.min(bins - start);
             let mut over_time = [[0.0f32; TILE]; TIME_FRAMES];
             let mut over_freq = [[0.0f32; TILE]; FREQUENCY_SPAN];
-            for (f, row) in over_time.iter_mut().enumerate() {
-                row[..count].copy_from_slice(&self.magnitudes[f][start..start + count]);
-            }
-            for (k, row) in over_freq.iter_mut().enumerate() {
-                row[..count].copy_from_slice(&self.mirrored[start + k..start + k + count]);
+            // Full tiles copy a constant length (inlined); only the last one is partial.
+            if count == TILE {
+                for (row, m) in over_time.iter_mut().zip(&self.magnitudes) {
+                    row.copy_from_slice(&m[start..start + TILE]);
+                }
+                for (k, row) in over_freq.iter_mut().enumerate() {
+                    row.copy_from_slice(&self.mirrored[start + k..start + k + TILE]);
+                }
+            } else {
+                for (row, m) in over_time.iter_mut().zip(&self.magnitudes) {
+                    row[..count].copy_from_slice(&m[start..start + count]);
+                }
+                for (k, row) in over_freq.iter_mut().enumerate() {
+                    row[..count].copy_from_slice(&self.mirrored[start + k..start + k + count]);
+                }
             }
             sort_rows(&mut over_time, &MEDIAN9);
             sort_rows(&mut over_freq, &MEDIAN13);
@@ -255,13 +268,14 @@ impl SplitSeparator {
         let smooth_seconds = s.smoothing_ms as f64 * 0.001;
         let fall = if smooth_seconds > 1.0e-4 { (-hop_seconds / smooth_seconds).exp() as f32 } else { 0.0 };
         let rise = if smooth_seconds > 1.0e-4 { (-4.0 * hop_seconds / smooth_seconds).exp() as f32 } else { 0.0 };
+        let (raw, held, mask) = (&self.raw_mask[..bins], &mut self.held[..bins], &mut self.mask[..bins]);
         for b in 0..bins {
-            let below = self.raw_mask[b.saturating_sub(1)];
-            let above = self.raw_mask[(b + 1).min(bins - 1)];
-            let blurred = 0.25 * below + 0.5 * self.raw_mask[b] + 0.25 * above;
-            self.held[b] = blurred.max(self.held[b] * hold);
-            let c = if self.held[b] > self.mask[b] { rise } else { fall };
-            self.mask[b] = self.held[b] + c * (self.mask[b] - self.held[b]);
+            let below = raw[b.saturating_sub(1)];
+            let above = raw[(b + 1).min(bins - 1)];
+            let blurred = 0.25 * below + 0.5 * raw[b] + 0.25 * above;
+            held[b] = blurred.max(held[b] * hold);
+            let c = if held[b] > mask[b] { rise } else { fall };
+            mask[b] = held[b] + c * (mask[b] - held[b]);
         }
         let frame_start = self.seen - self.fft_size as i64 - (FUTURE_FRAMES * self.hop) as i64;
         self.add_frame(0, centre, frame_start);
@@ -271,40 +285,57 @@ impl SplitSeparator {
     }
 
     fn analyse(&mut self, ch: usize, slot: usize) {
-        let n = self.fft_size;
+        let (n, hop) = (self.fft_size, self.hop);
         let start = self.seen - n as i64;
-        for i in 0..n {
-            let t = start + i as i64;
-            let s = if t >= 0 { self.input[ch][(t % n as i64) as usize] } else { 0.0 };
-            self.frame[i] = Cf::new(s * self.window[i], 0.0);
+        // Frames start on a hop and the ring is whole hops long, so each hop of the frame is one
+        // contiguous run of the ring, wholly before the stream started or wholly after.
+        debug_assert_eq!(start % hop as i64, 0);
+        let input = &self.input[ch][..n];
+        for ((frame, window), c) in self.frame[..n].chunks_exact_mut(hop).zip(self.window[..n].chunks_exact(hop)).zip(0..) {
+            let t = start + (c * hop) as i64;
+            if t < 0 {
+                for (f, &w) in frame.iter_mut().zip(window) {
+                    *f = Cf::new(0.0 * w, 0.0);
+                }
+            } else {
+                let p = (t & (n as i64 - 1)) as usize;
+                for ((f, &w), &x) in frame.iter_mut().zip(window).zip(&input[p..p + hop]) {
+                    *f = Cf::new(x * w, 0.0);
+                }
+            }
         }
         if let Some(fft) = self.transform.as_mut() {
-            fft.forward(&mut self.frame);
+            fft.forward_into(&self.frame, &mut self.scratch);
         }
         let bins = self.bins;
-        self.spectra[ch][slot][..bins].copy_from_slice(&self.frame[..bins]);
+        self.spectra[ch][slot][..bins].copy_from_slice(&self.scratch[..bins]);
     }
 
     fn add_frame(&mut self, ch: usize, slot: usize, frame_start: i64) {
-        let n = self.fft_size;
-        for b in 0..self.bins {
-            self.scratch[b] = self.spectra[ch][slot][b] * self.mask[b];
+        let (n, bins, hop) = (self.fft_size, self.bins, self.hop);
+        let (spectrum, mask, scratch) = (&self.spectra[ch][slot][..bins], &self.mask[..bins], &mut self.scratch[..n]);
+        for b in 0..bins {
+            scratch[b] = spectrum[b] * mask[b];
             if b > 0 && b < n / 2 {
-                self.scratch[n - b] = self.scratch[b].conj();
+                scratch[n - b] = scratch[b].conj();
             }
         }
-        if let Some(fft) = self.transform.as_mut() {
-            fft.inverse(&mut self.scratch);
-        }
-        let ring_size = self.output[ch].len() as i64;
-        let hop = self.hop as i64;
-        for i in 0..n {
-            let t = frame_start + i as i64;
+        let Some(fft) = self.transform.as_mut() else { return };
+        fft.inverse_unscaled_into(&self.scratch, &mut self.frame);
+        let unscale = fft.inverse_scale();
+        // As in `analyse`: whole hops, each contiguous in the ring, so hop_scale runs from its start.
+        debug_assert_eq!(frame_start % hop as i64, 0);
+        let output = &mut self.output[ch];
+        let ring_mask = output.len() as i64 - 1;
+        for ((frame, window), c) in self.frame[..n].chunks_exact(hop).zip(self.window[..n].chunks_exact(hop)).zip(0..) {
+            let t = frame_start + (c * hop) as i64;
             if t < 0 {
                 continue;
             }
-            let scale = self.hop_scale[(t % hop) as usize];
-            self.output[ch][(t % ring_size) as usize] += self.scratch[i].re * self.window[i] * scale;
+            let p = (t & ring_mask) as usize;
+            for (((o, f), &w), &h) in output[p..p + hop].iter_mut().zip(frame).zip(window).zip(&self.hop_scale[..hop]) {
+                *o += f.re * unscale * w * h;
+            }
         }
     }
 
@@ -313,7 +344,7 @@ impl SplitSeparator {
             return 0.0;
         }
         let ring = &mut self.output[ch];
-        let idx = (t % ring.len() as i64) as usize;
+        let idx = (t & (ring.len() as i64 - 1)) as usize;
         let s = ring[idx];
         ring[idx] = 0.0;
         s
