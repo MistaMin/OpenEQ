@@ -169,10 +169,13 @@ impl SplitSeparator {
             return;
         }
         let stereo = in_right.is_some();
-        let fs = self.fft_size as i64;
+        // The rings and the hop are powers of two and `seen` is never negative: masking is `%`
+        // without a 64-bit division per sample.
+        let fmask = self.fft_size as i64 - 1;
+        let hmask = self.hop as i64 - 1;
         let dmask = self.delay_size as i64 - 1;
         for i in 0..n {
-            let ii = (self.seen % fs) as usize;
+            let ii = (self.seen & fmask) as usize;
             let di = (self.seen & dmask) as usize;
             self.input[0][ii] = in_left[i];
             self.delay[0][di] = in_left[i];
@@ -181,7 +184,7 @@ impl SplitSeparator {
                 self.delay[1][di] = r[i];
             }
             self.seen += 1;
-            if self.seen % self.hop as i64 == 0 {
+            if self.seen & hmask == 0 {
                 self.synthesise(stereo, settings);
             }
             let emit = self.seen - 1 - self.latency as i64;
@@ -275,14 +278,14 @@ impl SplitSeparator {
         let start = self.seen - n as i64;
         for i in 0..n {
             let t = start + i as i64;
-            let s = if t >= 0 { self.input[ch][(t % n as i64) as usize] } else { 0.0 };
+            let s = if t >= 0 { self.input[ch][(t & (n as i64 - 1)) as usize] } else { 0.0 };
             self.frame[i] = Cf::new(s * self.window[i], 0.0);
         }
         if let Some(fft) = self.transform.as_mut() {
-            fft.forward(&mut self.frame);
+            fft.forward_into(&self.frame, &mut self.scratch);
         }
         let bins = self.bins;
-        self.spectra[ch][slot][..bins].copy_from_slice(&self.frame[..bins]);
+        self.spectra[ch][slot][..bins].copy_from_slice(&self.scratch[..bins]);
     }
 
     fn add_frame(&mut self, ch: usize, slot: usize, frame_start: i64) {
@@ -293,18 +296,18 @@ impl SplitSeparator {
                 self.scratch[n - b] = self.scratch[b].conj();
             }
         }
-        if let Some(fft) = self.transform.as_mut() {
-            fft.inverse(&mut self.scratch);
-        }
-        let ring_size = self.output[ch].len() as i64;
-        let hop = self.hop as i64;
+        let Some(fft) = self.transform.as_mut() else { return };
+        fft.inverse_unscaled_into(&self.scratch, &mut self.frame);
+        let unscale = fft.inverse_scale();
+        let ring_mask = self.output[ch].len() as i64 - 1;
+        let hop_mask = self.hop as i64 - 1;
         for i in 0..n {
             let t = frame_start + i as i64;
             if t < 0 {
                 continue;
             }
-            let scale = self.hop_scale[(t % hop) as usize];
-            self.output[ch][(t % ring_size) as usize] += self.scratch[i].re * self.window[i] * scale;
+            let scale = self.hop_scale[(t & hop_mask) as usize];
+            self.output[ch][(t & ring_mask) as usize] += self.frame[i].re * unscale * self.window[i] * scale;
         }
     }
 
@@ -313,7 +316,7 @@ impl SplitSeparator {
             return 0.0;
         }
         let ring = &mut self.output[ch];
-        let idx = (t % ring.len() as i64) as usize;
+        let idx = (t & (ring.len() as i64 - 1)) as usize;
         let s = ring[idx];
         ring[idx] = 0.0;
         s

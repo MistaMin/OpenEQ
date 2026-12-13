@@ -111,6 +111,8 @@ pub struct ResonanceEngine {
     wanted: [Vec<f32>; 2],
     reduction: [Vec<f32>; 2],
     spectrum: [Vec<Cf>; 4],
+    /// Time-domain frame for and from the transforms.
+    frame: Vec<Cf>,
     focus_weight: Vec<f32>,
     focus_cached: [Focus; MAX_FOCUS],
     focus_cached_count: i32,
@@ -145,6 +147,7 @@ impl Default for ResonanceEngine {
             wanted: Default::default(),
             reduction: Default::default(),
             spectrum: Default::default(),
+            frame: Vec::new(),
             focus_weight: Vec::new(),
             focus_cached: [Focus::default(); MAX_FOCUS],
             focus_cached_count: -1,
@@ -195,6 +198,7 @@ impl ResonanceEngine {
         for s in self.spectrum.iter_mut() {
             *s = vec![Cf::default(); n];
         }
+        self.frame = vec![Cf::default(); n];
         self.focus_weight = vec![1.0; bins];
         self.focus_cached = [Focus::default(); MAX_FOCUS];
         self.focus_cached_count = -1;
@@ -268,9 +272,12 @@ impl ResonanceEngine {
         }
         let stereo = right.is_some();
         let keyed = side_left.is_some();
-        let fs = self.fft_size as i64;
+        // The rings and the hop are powers of two and `seen` is never negative: masking is `%`
+        // without a 64-bit division per sample.
+        let fmask = self.fft_size as i64 - 1;
+        let hmask = self.hop as i64 - 1;
         for i in 0..n {
-            let slot = (self.seen % fs) as usize;
+            let slot = (self.seen & fmask) as usize;
             self.input[0][slot] = left[i];
             if let Some(r) = right.as_deref() {
                 self.input[1][slot] = r[i];
@@ -282,7 +289,7 @@ impl ResonanceEngine {
                 _ => 0.0,
             };
             self.seen += 1;
-            if self.seen % self.hop as i64 == 0 {
+            if self.seen & hmask == 0 {
                 self.process_frame(stereo, keyed, s);
             }
             let emit = self.seen - 1 - self.latency_samples() as i64;
@@ -463,31 +470,30 @@ impl ResonanceEngine {
     fn analyse(&mut self, ch: usize) {
         let n = self.fft_size;
         let start = self.seen - n as i64;
-        let spec = &mut self.spectrum[ch];
         for i in 0..n {
             let t = start + i as i64;
-            let s = if t >= 0 { self.input[ch][(t % n as i64) as usize] } else { 0.0 };
-            spec[i] = Cf::new(s * self.window[i], 0.0);
+            let s = if t >= 0 { self.input[ch][(t & (n as i64 - 1)) as usize] } else { 0.0 };
+            self.frame[i] = Cf::new(s * self.window[i], 0.0);
         }
         if let Some(fft) = self.transform.as_mut() {
-            fft.forward(spec);
+            fft.forward_into(&self.frame, &mut self.spectrum[ch]);
         }
     }
 
     fn add_frame(&mut self, ch: usize) {
         let n = self.fft_size;
-        if let Some(fft) = self.transform.as_mut() {
-            fft.inverse(&mut self.spectrum[ch]);
-        }
+        let Some(fft) = self.transform.as_mut() else { return };
+        fft.inverse_unscaled_into(&self.spectrum[ch], &mut self.frame);
+        let unscale = fft.inverse_scale();
         let frame_start = self.seen - n as i64;
-        let ring_size = self.output[ch].len() as i64;
-        let hop = self.hop as i64;
+        let ring_mask = self.output[ch].len() as i64 - 1;
+        let hop_mask = self.hop as i64 - 1;
         for i in 0..n {
             let t = frame_start + i as i64;
             if t < 0 {
                 continue;
             }
-            self.output[ch][(t % ring_size) as usize] += self.spectrum[ch][i].re * self.window[i] * self.hop_scale[(t % hop) as usize];
+            self.output[ch][(t & ring_mask) as usize] += self.frame[i].re * unscale * self.window[i] * self.hop_scale[(t & hop_mask) as usize];
         }
     }
 
@@ -496,7 +502,7 @@ impl ResonanceEngine {
             return 0.0;
         }
         let ring = &mut self.output[ch];
-        let idx = (t % ring.len() as i64) as usize;
+        let idx = (t & (ring.len() as i64 - 1)) as usize;
         let s = ring[idx];
         ring[idx] = 0.0;
         s
