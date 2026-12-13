@@ -5,14 +5,14 @@ use super::response_model::{self as rm, FilterType, NormalizedStage, StereoMode,
 
 pub const NUM_LANES: usize = 4; // 0/1 = left/mid, right/side; 2/3 = the split second path
 pub const MAX_CHUNK: usize = 512;
-/// A chain call cuts each chunk into this many sub-blocks; that many band stages run interleaved.
-const SUB_BLOCKS: usize = 8;
+/// A chain call cuts each chunk into this many sub-blocks; that many bands run interleaved.
+const SUB_BLOCKS: usize = 4;
 /// Bands in one chain pass; a longer chain runs as consecutive passes.
 const MAX_LINKS: usize = 32;
 /// Stages one kernel call interleaves at most; a diagonal step with more runs them in even groups.
 const GROUP: usize = 8;
-/// Jobs of one diagonal step: every live position, a vector for each of two chains.
-const MAX_JOBS: usize = 2 * SUB_BLOCKS;
+/// Jobs of one diagonal step: every stage of every live band, a vector for each of two chains.
+const MAX_JOBS: usize = 2 * SUB_BLOCKS * MAX_STAGES;
 
 #[inline]
 fn snap_to_zero(x: &mut f64) {
@@ -296,9 +296,10 @@ impl EqBand {
     /// process_channel, the wet ramp, the mid/side encode and decode, f32 between bands.
     ///
     /// Each stage is a recurrence whose ~13-cycle step leaves the FP units mostly idle, so a
-    /// chunk is cut into sub-blocks and the chain's stages run on a diagonal: the chain's stage j
-    /// works on sub-block u at step u + j. Stages at one step are independent and run
-    /// interleaved; every stage still sees its samples in order and snaps at the chunk's end.
+    /// chunk is cut into sub-blocks and the chain's bands run on a diagonal: band j works on
+    /// sub-block u at step u + j. The stages of a step run interleaved, a band's next stage one
+    /// sample behind the one before it; every stage still sees its samples in order and snaps at
+    /// the chunk's end.
     pub fn process_chain(bands: &mut [EqBand], links: &[Link], left: &mut [f32], right: Option<&mut [f32]>) {
         Self::process_chains([Some(ChainIo { bands, links, left, right }), None]);
     }
@@ -770,9 +771,8 @@ struct Slot<'a, K: Kernel> {
     /// One-lane bands of both chains with as many stages: one vector in the first one's scratch,
     /// the first chain in lane a, the second in lane b.
     paired: bool,
-    /// Diagonal positions of the first and the last stage.
-    first: usize,
-    last: usize,
+    /// Diagonal position: the band works on sub-block u at step pos + u, all its stages.
+    pos: usize,
     /// Every stage is the identity and every state +0: a sub-block of plain input passes through.
     /// Cleared by the first sub-block that is not plain; the stages take that one and the rest.
     /// Running them on plain input gives the same bits, so two chains' bands share the flag.
@@ -814,29 +814,28 @@ impl<K: Kernel> Slot<'_, K> {
         }
     }
 
-    /// The stage jobs of diagonal step `tau`: stage s works on sub-block tau - first - s.
-    fn jobs(&self, tau: usize, (units, block, n): (usize, usize, usize), jobs: &mut [Job<K>; MAX_JOBS], count: &mut usize) {
-        let d = tau - self.first;
-        let s_lo = (d + 1).saturating_sub(units);
+    /// The stage jobs of sub-block `u`: each member's stages in order (see run_jobs).
+    fn jobs(&self, u: usize, (block, n): (usize, usize), jobs: &mut [Job<K>; MAX_JOBS], count: &mut usize) {
+        if (self.skip >> u) & 1 != 0 {
+            return;
+        }
+        let len = block.min(n - u * block);
         let mut push = |m: &Member<'_, K>, s: usize, zb: *mut K::Z| {
-            let u = d - s;
-            if (self.skip >> u) & 1 == 0
-                && let Some(j) = jobs.get_mut(*count)
-            {
+            if let Some(j) = jobs.get_mut(*count) {
                 // SAFETY: u < units, so the sub-block starts inside the chunk; s < stages.
-                *j = Job { x: unsafe { m.x.add(u * block) }, len: block.min(n - u * block), c: unsafe { m.c.add(s) }, za: m.z(s, m.lanes[0]), zb };
+                *j = Job { x: unsafe { m.x.add(u * block) }, len, c: unsafe { m.c.add(s) }, za: m.z(s, m.lanes[0]), zb };
                 *count += 1;
             }
         };
         match &self.m {
             [Some(a), Some(b)] if self.paired => {
-                for s in s_lo..=d.min(a.stages - 1) {
+                for s in 0..a.stages {
                     push(a, s, b.z(s, b.lanes[0]));
                 }
             }
             m => {
-                for m in m.iter().flatten().filter(|m| m.stages > 0) {
-                    for s in s_lo..=d.min(m.stages - 1) {
+                for m in m.iter().flatten() {
+                    for s in 0..m.stages {
                         push(m, s, m.z(s, m.lanes[1]));
                     }
                 }
@@ -985,8 +984,8 @@ fn chain_pass<K: Kernel>(io: [Option<PassIo<'_>>; 2], at: (usize, usize)) {
     if n == 0 {
         return;
     }
-    // Two chains have about twice the stages per position: half the sub-blocks keep the same jobs
-    // per step, at twice the samples per job.
+    // Two chains have about twice the stages per band: half the sub-blocks keep about as many
+    // jobs per step, at twice the samples per job.
     let block = n.div_ceil(if io[1].is_some() { SUB_BLOCKS / 2 } else { SUB_BLOCKS });
     let units = n.div_ceil(block);
     let mut chans: [Option<Io<'_>>; 2] = [None, None];
@@ -999,7 +998,6 @@ fn chain_pass<K: Kernel>(io: [Option<PassIo<'_>>; 2], at: (usize, usize)) {
     }
     let mut slots: [Option<Slot<'_, K>>; MAX_LINKS] = Default::default();
     let mut count = 0;
-    let mut next = 0;
     let links = found[0].as_ref().map_or(0, |f| f.1.len());
     for (j, slot) in slots.iter_mut().enumerate().take(links) {
         let mut m: [Option<Member<'_, K>>; 2] = [None, None];
@@ -1027,9 +1025,7 @@ fn chain_pass<K: Kernel>(io: [Option<PassIo<'_>>; 2], at: (usize, usize)) {
                 }
             }
         }
-        let span = m.iter().flatten().map(|m| m.stages).max().unwrap_or(0).max(1);
-        *slot = Some(Slot { m, paired, first: next, last: next + span - 1, clean, skip: 0 });
-        next += span;
+        *slot = Some(Slot { m, paired, pos: count, clean, skip: 0 });
         count += 1;
     }
     let slots = &mut slots[..count];
@@ -1041,31 +1037,23 @@ fn chain_pass<K: Kernel>(io: [Option<PassIo<'_>>; 2], at: (usize, usize)) {
     }
     let span = |u: usize| u * block..((u + 1) * block).min(n);
     let mut jobs = [Job::<K>::NONE; MAX_JOBS];
-    let mut lo = 0;
-    for tau in 0..next + units - 1 {
-        // Stage position j works on sub-block tau - j, so positions tau - units + 1 ..= tau are live.
-        let oldest = (tau + 1).saturating_sub(units);
-        while slots.get(lo).is_some_and(|s| s.as_ref().is_some_and(|s| s.last < oldest)) {
-            lo += 1;
-        }
-        let hi = lo + slots[lo..].iter().take_while(|s| s.as_ref().is_some_and(|s| s.first <= tau)).count();
-        let active = &mut slots[lo..hi];
+    for tau in 0..count + units - 1 {
+        // Band j works on sub-block tau - j, so bands tau - units + 1 ..= tau are live.
+        let active = &mut slots[(tau + 1).saturating_sub(units)..(tau + 1).min(count)];
         for s in active.iter_mut().flatten() {
-            let u = tau - s.first;
-            if u < units {
-                s.input(u, span(u), &chans);
-            }
+            let u = tau - s.pos;
+            s.input(u, span(u), &chans);
         }
-        let mut count = 0;
+        let mut k = 0;
         for s in active.iter().flatten() {
-            s.jobs(tau, (units, block, n), &mut jobs, &mut count);
+            s.jobs(tau - s.pos, (block, n), &mut jobs, &mut k);
         }
-        // SAFETY: the jobs are distinct stages or sub-blocks of the pass's bands.
-        unsafe { run_batch(&mut jobs[..count]) };
+        // SAFETY: the jobs are distinct stages of the pass's bands, on distinct sub-blocks for
+        // distinct bands; a band's stages run in order.
+        unsafe { run_batch(&jobs[..k]) };
         for s in active.iter().flatten() {
-            if let Some(u) = tau.checked_sub(s.last).filter(|&u| u < units) {
-                s.output(u, span(u), &mut chans, at);
-            }
+            let u = tau - s.pos;
+            s.output(u, span(u), &mut chans, at);
         }
     }
     for m in slots.iter().flatten().flat_map(|s| s.m.iter().flatten()) {
@@ -1078,65 +1066,83 @@ fn chain_pass<K: Kernel>(io: [Option<PassIo<'_>>; 2], at: (usize, usize)) {
     }
 }
 
-/// Runs the jobs interleaved, in even groups of at most GROUP; a chunk's last sub-block may be
-/// shorter, so longest first and the common length at a time.
+/// Runs the jobs interleaved in even groups of at most GROUP, the groups in order, so a stage in a
+/// later group runs after the one before it.
 ///
-/// Safety: every job's samples and states are live and no two jobs share either.
-unsafe fn run_batch<K: Kernel>(jobs: &mut [Job<K>]) {
-    if jobs.windows(2).any(|w| w[0].len != w[1].len) {
-        jobs.sort_unstable_by_key(|j| std::cmp::Reverse(j.len));
+/// Safety: every job's samples and states are live; jobs share them only as one band's stages, in
+/// order.
+unsafe fn run_batch<K: Kernel>(jobs: &[Job<K>]) {
+    let groups = jobs.len().div_ceil(GROUP);
+    if groups == 0 {
+        return;
     }
-    let mut jobs = jobs;
-    while let Some(len) = jobs.last().map(|j| j.len) {
-        let groups = jobs.len().div_ceil(GROUP);
-        let (size, extra) = (jobs.len() / groups, jobs.len() % groups);
-        let mut rest = &*jobs;
-        for g in 0..groups {
-            let (group, tail) = rest.split_at(size + usize::from(g < extra));
-            rest = tail;
-            // SAFETY: as the caller's.
-            unsafe {
-                match group.len() {
-                    1 => run_jobs::<K, 1>(group, len),
-                    2 => run_jobs::<K, 2>(group, len),
-                    3 => run_jobs::<K, 3>(group, len),
-                    4 => run_jobs::<K, 4>(group, len),
-                    5 => run_jobs::<K, 5>(group, len),
-                    6 => run_jobs::<K, 6>(group, len),
-                    7 => run_jobs::<K, 7>(group, len),
-                    _ => run_jobs::<K, 8>(group, len),
-                }
+    let (size, extra) = (jobs.len() / groups, jobs.len() % groups);
+    let mut rest = jobs;
+    for g in 0..groups {
+        let (group, tail) = rest.split_at(size + usize::from(g < extra));
+        rest = tail;
+        // SAFETY: as the caller's.
+        unsafe {
+            match group.len() {
+                1 => run_jobs::<K, 1>(group),
+                2 => run_jobs::<K, 2>(group),
+                3 => run_jobs::<K, 3>(group),
+                4 => run_jobs::<K, 4>(group),
+                5 => run_jobs::<K, 5>(group),
+                6 => run_jobs::<K, 6>(group),
+                7 => run_jobs::<K, 7>(group),
+                _ => run_jobs::<K, 8>(group),
             }
         }
-        for j in jobs.iter_mut() {
-            // SAFETY: len <= j.len.
-            j.x = unsafe { j.x.add(len) };
-            j.len -= len;
-        }
-        let keep = jobs.iter().take_while(|j| j.len > 0).count();
-        jobs = &mut jobs[..keep];
     }
 }
 
-/// G independent stage recurrences over their first `len` samples, interleaved sample by sample
-/// so their latency chains overlap.
+/// G stage recurrences interleaved sample by sample so their latency chains overlap. A job on the
+/// samples of the job before it (the band's next stage) runs one sample behind it: step k takes
+/// sample k - off of each job, off counting the jobs before it on those samples.
 ///
 /// Safety: as run_batch's.
 #[inline(always)]
-unsafe fn run_jobs<K: Kernel, const G: usize>(jobs: &[Job<K>], len: usize) {
+unsafe fn run_jobs<K: Kernel, const G: usize>(jobs: &[Job<K>]) {
     let Ok(jobs) = <&[Job<K>; G]>::try_from(jobs) else { return };
     // SAFETY: as the caller's; a one-lane band's two lanes are one state, read twice.
     let mut v = jobs.map(|j| unsafe { K::load(*j.za, *j.zb) });
-    // Pointers out of the job list, which the stores could alias.
-    let (xs, cs) = (jobs.map(|j| j.x), jobs.map(|j| unsafe { *j.c }));
-    for t in 0..len {
-        for ((x, c), v) in xs.iter().zip(&cs).zip(&mut v) {
-            // SAFETY: t < len samples at x; the coefficients are the band's own.
+    // Out of the job list, which the stores could alias.
+    let cs = jobs.map(|j| unsafe { *j.c });
+    let mut off = [0usize; G];
+    for g in 1..G {
+        if jobs[g].x == jobs[g - 1].x {
+            off[g] = off[g - 1] + 1;
+        }
+    }
+    // Sample k of job g is at base[g] + k, for off[g] <= k < off[g] + len.
+    let base: [*mut K::X; G] = std::array::from_fn(|g| jobs[g].x.wrapping_sub(off[g]));
+    let (lo, hi, end) = (0..G).fold((0, usize::MAX, 0), |(lo, hi, end), g| (lo.max(off[g]), hi.min(off[g] + jobs[g].len), end.max(off[g] + jobs[g].len)));
+    let guarded = |k: usize, v: &mut [K::V; G]| {
+        for g in 0..G {
+            if off[g] <= k && k < off[g] + jobs[g].len {
+                // SAFETY: inside job g's samples.
+                unsafe {
+                    let x = base[g].wrapping_add(k);
+                    *x = K::step(*x, &cs[g], &mut v[g]);
+                }
+            }
+        }
+    };
+    for k in 0..lo.min(end) {
+        guarded(k, &mut v);
+    }
+    for k in lo..hi.max(lo) {
+        for ((x, c), v) in base.iter().zip(&cs).zip(&mut v) {
+            // SAFETY: every job's samples hold k.
             unsafe {
-                let x = x.add(t);
+                let x = x.wrapping_add(k);
                 *x = K::step(*x, c, v);
             }
         }
+    }
+    for k in hi.max(lo)..end {
+        guarded(k, &mut v);
     }
     for (j, v) in jobs.iter().zip(v) {
         let [a, b] = K::store(v);
