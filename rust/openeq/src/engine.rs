@@ -760,10 +760,6 @@ impl Engine {
         Self::read_line(if ch == 0 { &self.delay_l } else { &self.delay_r }, self.delay_write, d)
     }
 
-    fn read_side_delay(&self, ch: usize, d: usize) -> f32 {
-        Self::read_line(if ch == 0 { &self.side_delay_l } else { &self.side_delay_r }, self.delay_write, d)
-    }
-
     fn write_side_delay_slot(&mut self, l: f32, r: f32) {
         if self.side_delay_l.is_empty() {
             return;
@@ -1533,16 +1529,24 @@ impl Engine {
             if (self.lookahead_samples > 0 || self.split_delay_samples > 0) && !self.delay_l.is_empty() {
                 let lead = ((b.dyn_lookahead_ms as f64 * 0.001 * sr).round() as i64).clamp(0, self.lookahead_samples as i64) as usize;
                 let extra = self.lookahead_samples - lead + self.split_delay_samples;
-                for k in 0..count {
-                    let age = (seg_n - 1 - (pos + k)) + extra;
-                    if external {
-                        scratch_l[k] = self.read_side_delay(0, age);
-                        scratch_r[k] = self.read_side_delay(1, age);
-                    } else {
-                        scratch_l[k] = self.read_delay(0, age);
-                        scratch_r[k] = self.read_delay(1, age);
+                // read_line for ages oldest..oldest-count+1, one or two copies instead of a division per sample.
+                let read_run = |line: &[f32], out: &mut [f32]| {
+                    let oldest = (seg_n - 1 - pos) + extra;
+                    if line.len() <= oldest {
+                        for (k, o) in out.iter_mut().enumerate() {
+                            *o = Self::read_line(line, self.delay_write, oldest - k);
+                        }
+                        return;
                     }
-                }
+                    let start = (self.delay_write as i64 - 1 - oldest as i64).rem_euclid(line.len() as i64) as usize;
+                    let first = out.len().min(line.len() - start);
+                    let (head, tail) = out.split_at_mut(first);
+                    head.copy_from_slice(&line[start..start + first]);
+                    tail.copy_from_slice(&line[..tail.len()]);
+                };
+                let (from_l, from_r) = if external { (&self.side_delay_l, &self.side_delay_r) } else { (&self.delay_l, &self.delay_r) };
+                read_run(from_l, &mut scratch_l[..count]);
+                read_run(from_r, &mut scratch_r[..count]);
                 left = &scratch_l[..count];
                 right = &scratch_r[..count];
             } else if external {
