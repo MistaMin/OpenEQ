@@ -186,6 +186,9 @@ fn zero_non_finite(s: &mut [f32]) -> bool {
     found
 }
 
+/// The audible bands' (type, frequency, gain, q, slope) bits in order, their count, the rate's bits.
+type AutoGainKey = ([(FilterType, u32, u32, u32, i32); NUM_BANDS], usize, u64);
+
 #[derive(Clone, Copy, Default)]
 struct BandSmoother {
     log_frequency: Smoothed,
@@ -300,6 +303,8 @@ pub struct Engine {
     saturator: Saturator,
     spectral: ResonanceEngine,
     auto_gain_designs: Vec<DesignedBand>,
+    /// Auto gain's compensation, with the audible bands' design inputs and the rate it is from.
+    auto_gain: Option<(AutoGainKey, f32)>,
     audition_band: Box<EqBand>,
     detector_monitor: Box<EqBand>,
     reported_latency: usize,
@@ -379,6 +384,7 @@ impl Engine {
             saturator: Saturator::default(),
             spectral,
             auto_gain_designs: vec![DesignedBand::default(); NUM_BANDS],
+            auto_gain: None,
             audition_band: Box::default(),
             detector_monitor: Box::default(),
             reported_latency: 0,
@@ -1422,20 +1428,32 @@ impl Engine {
         let sr = self.current_sample_rate;
         if v[g::AUTO_GAIN] > 0.5 {
             const PROBES: [f64; 7] = [80.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0];
-            let mut count = 0;
+            let mut key: AutoGainKey = ([(FilterType::Bell, 0, 0, 0, 0); NUM_BANDS], 0, sr.to_bits());
             for b in params.iter().filter(|b| is_audible(b, solo)) {
-                self.auto_gain_designs[count] = rm::design_band(b.ty, b.frequency, b.gain_db, b.q, b.slope_db, sr);
-                count += 1;
+                key.0[key.1] = (b.ty, b.frequency.to_bits(), b.gain_db.to_bits(), b.q.to_bits(), b.slope_db);
+                key.1 += 1;
             }
-            let mut sum = 0.0;
-            for f in PROBES {
-                let mut m = 1.0;
-                for d in &self.auto_gain_designs[..count] {
-                    m *= rm::designed_magnitude(d, f, sr);
+            let comp = match &self.auto_gain {
+                Some((k, comp)) if *k == key => *comp,
+                _ => {
+                    let mut count = 0;
+                    for b in params.iter().filter(|b| is_audible(b, solo)) {
+                        self.auto_gain_designs[count] = rm::design_band(b.ty, b.frequency, b.gain_db, b.q, b.slope_db, sr);
+                        count += 1;
+                    }
+                    let mut sum = 0.0;
+                    for f in PROBES {
+                        let mut m = 1.0;
+                        for d in &self.auto_gain_designs[..count] {
+                            m *= rm::designed_magnitude(d, f, sr);
+                        }
+                        sum += m;
+                    }
+                    let comp = ((PROBES.len() as f64 / sum.max(1.0e-6)) as f32).clamp(0.25, 4.0);
+                    self.auto_gain = Some((key, comp));
+                    comp
                 }
-                sum += m;
-            }
-            let comp = ((PROBES.len() as f64 / sum.max(1.0e-6)) as f32).clamp(0.25, 4.0);
+            };
             for ch in buf.iter_mut().take(chans) {
                 for s in ch[off..off + n].iter_mut() {
                     *s *= comp;
