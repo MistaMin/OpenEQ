@@ -735,13 +735,13 @@ impl Engine {
     fn design_band_pair(&mut self, i: usize, b: &BandState, frequency: f32, gain_db: f32, q: f32, trans_db: f32, tail_db: f32) -> bool {
         let changed = self.bands[i].apply_if_changed(b.ty, frequency, gain_db + trans_db, q, b.slope_db);
         if self.any_split_bands || self.split_engaged {
-            let tail = &mut self.split_tail_bands[i];
+            let (main, tail) = (&self.bands[i], &mut self.split_tail_bands[i]);
             tail.set_pan(b.pan);
             if tail.stereo_mode() != b.stereo_mode {
                 tail.set_stereo_mode(b.stereo_mode);
                 tail.reset_state();
             }
-            self.graph_band_dirty[i] |= tail.apply_if_changed(b.ty, frequency, gain_db + tail_db, q, b.slope_db);
+            self.graph_band_dirty[i] |= tail.apply_like(main, b.ty, frequency, gain_db + tail_db, q, b.slope_db);
         }
         self.graph_band_dirty[i] |= changed;
         changed

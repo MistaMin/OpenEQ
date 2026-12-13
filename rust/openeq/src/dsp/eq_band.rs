@@ -138,6 +138,16 @@ impl EqBand {
 
     /// Installs this design. Returns false when it matches what is installed already.
     pub fn apply_if_changed(&mut self, ty: FilterType, frequency: f32, gain_db: f32, q: f32, slope_db: i32) -> bool {
+        self.apply_design(None, ty, frequency, gain_db, q, slope_db)
+    }
+
+    /// `apply_if_changed`, taking the stages from `twin` when it holds the design these inputs make
+    /// (a split's tail band beside its main band at equal split gains): designed once, not twice.
+    pub fn apply_like(&mut self, twin: &EqBand, ty: FilterType, frequency: f32, gain_db: f32, q: f32, slope_db: i32) -> bool {
+        self.apply_design(Some(twin), ty, frequency, gain_db, q, slope_db)
+    }
+
+    fn apply_design(&mut self, twin: Option<&EqBand>, ty: FilterType, frequency: f32, gain_db: f32, q: f32, slope_db: i32) -> bool {
         if self.sample_rate <= 0.0 {
             return false;
         }
@@ -158,39 +168,51 @@ impl EqBand {
             return false;
         }
         self.design_key = Some(key);
-        let mut designed = rm::design_band_t(ty, frequency, gain_db, q, slope_db, self.sample_rate);
-        let mut to_write = designed.stage_count.clamp(1, MAX_STAGES);
-
-        if self.digital_plus_steps > 0 && to_write < MAX_STAGES {
-            let mut i = 0;
-            while i < designed.stage_count && to_write < MAX_STAGES {
-                let mut all_passes = [(0.0, 0.0); MAX_STAGES];
-                let steps = (self.digital_plus_steps as usize).min(MAX_STAGES - to_write);
-                self.digital_plus.all_passes(&designed.raw[i], designed.frequency, self.sample_rate, &mut all_passes[..steps]);
-                for &(d1, d2) in &all_passes[..steps] {
-                    designed.raw[to_write] = [d2, d1, 1.0, 1.0, d1, d2];
-                    to_write += 1;
-                }
-                i += 1;
+        // The design is a function of the key alone, so a twin holding this key has these stages.
+        let (to_write, applied_frequency, applied_q) = match twin.filter(|t| t.coefficients_ready && t.design_key == Some(key)) {
+            Some(t) => {
+                let n = t.active_stage_count;
+                self.coeffs[..n].copy_from_slice(&t.coeffs[..n]);
+                self.dd_coefficients[..n].copy_from_slice(&t.dd_coefficients[..n]);
+                (n, t.applied_frequency, t.applied_q)
             }
-        }
+            None => {
+                let mut designed = rm::design_band_t(ty, frequency, gain_db, q, slope_db, self.sample_rate);
+                let mut to_write = designed.stage_count.clamp(1, MAX_STAGES);
+
+                if self.digital_plus_steps > 0 && to_write < MAX_STAGES {
+                    let mut i = 0;
+                    while i < designed.stage_count && to_write < MAX_STAGES {
+                        let mut all_passes = [(0.0, 0.0); MAX_STAGES];
+                        let steps = (self.digital_plus_steps as usize).min(MAX_STAGES - to_write);
+                        self.digital_plus.all_passes(&designed.raw[i], designed.frequency, self.sample_rate, &mut all_passes[..steps]);
+                        for &(d1, d2) in &all_passes[..steps] {
+                            designed.raw[to_write] = [d2, d1, 1.0, 1.0, d1, d2];
+                            to_write += 1;
+                        }
+                        i += 1;
+                    }
+                }
+                for i in 0..to_write {
+                    let n = normalise(&designed.raw[i]);
+                    self.coeffs[i] = n;
+                    self.dd_coefficients[i] = n;
+                }
+                (to_write, designed.frequency, designed.q)
+            }
+        };
 
         let topology_changed = !self.coefficients_ready
             || ty != self.applied_type
             || to_write != self.active_stage_count
             || (rm::is_cut(ty) && slope_db != self.applied_slope);
 
-        for i in 0..to_write {
-            let n = normalise(&designed.raw[i]);
-            self.coeffs[i] = n;
-            self.dd_coefficients[i] = n;
-        }
         self.active_stage_count = to_write;
         self.applied_type = ty;
         self.applied_slope = slope_db;
-        self.applied_frequency = designed.frequency;
+        self.applied_frequency = applied_frequency;
         self.applied_gain = gain_db;
-        self.applied_q = designed.q;
+        self.applied_q = applied_q;
         self.coefficients_ready = true;
         if topology_changed {
             self.reset_state();
@@ -787,6 +809,45 @@ fn run_jobs<K: Kernel, const G: usize>(jobs: &mut [Job<'_, K>]) {
     for (j, v) in jobs.iter_mut().zip(v) {
         if let Some(z) = j.z.as_deref_mut() {
             K::store(z, j.lanes, v);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Everything a design leaves in a band, as bits.
+    fn design_bits(b: &EqBand) -> (Vec<u64>, usize, [u32; 3], i32, bool, String) {
+        let c = b.coeffs.iter().chain(&b.dd_coefficients).flatten().map(|x| x.to_bits()).collect();
+        let fields = [b.applied_frequency, b.applied_gain, b.applied_q].map(f32::to_bits);
+        (c, b.active_stage_count, fields, b.applied_slope, b.coefficients_ready, format!("{:?} {:?}", b.applied_type, b.design_key))
+    }
+
+    /// A band given its twin's design ends as the band that designs it: copied for the twin's own
+    /// inputs, designed for any other (here another gain), with and without Digital+.
+    #[test]
+    fn apply_like_matches_designing() {
+        let band = |steps: i32, prior: Option<FilterType>| {
+            let mut b = EqBand::default();
+            b.prepare(96000.0);
+            b.set_digital_plus_steps(steps);
+            if let Some(ty) = prior {
+                b.apply_if_changed(ty, 300.0, -2.0, 2.0, 24);
+            }
+            b
+        };
+        for steps in [0, 2] {
+            for (ty, gain) in [(FilterType::Bell, 3.5), (FilterType::LowShelf, -6.0), (FilterType::HighCut, 0.0)] {
+                let mut main = band(steps, None);
+                main.apply_if_changed(ty, 1200.0, gain, 0.9, 24);
+                for (tail_gain, prior) in [(gain, None), (gain, Some(FilterType::Bell)), (gain, Some(ty)), (gain - 3.0, None)] {
+                    let (mut copied, mut designed) = (band(steps, prior), band(steps, prior));
+                    let changed = copied.apply_like(&main, ty, 1200.0, tail_gain, 0.9, 24);
+                    assert_eq!(changed, designed.apply_if_changed(ty, 1200.0, tail_gain, 0.9, 24));
+                    assert_eq!(design_bits(&copied), design_bits(&designed), "{ty:?} {gain} -> {tail_gain}, prior {prior:?}, steps {steps}");
+                }
+            }
         }
     }
 }
