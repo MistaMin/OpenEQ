@@ -388,6 +388,8 @@ pub struct Engine {
     graph_scratch: Box<GraphSnapshot>,
     /// Something the graph shows changed since `graph_scratch` was built.
     graph_dirty: bool,
+    /// Bands whose design (or tail band's) changed since; their entries are rebuilt alone.
+    graph_band_dirty: [bool; NUM_BANDS],
     /// `graph_generation` right after this engine's last publish.
     graph_seen: u64,
     /// The band state read from the values of serial `params_serial` (taken out while a block runs),
@@ -480,6 +482,7 @@ impl Engine {
             was_fully_bypassed: false,
             graph_scratch: Box::default(),
             graph_dirty: true,
+            graph_band_dirty: [false; NUM_BANDS],
             graph_seen: 0,
             params: Some(Box::new([BandState::default(); NUM_BANDS])),
             values_serial: 0,
@@ -715,9 +718,9 @@ impl Engine {
                 tail.set_stereo_mode(b.stereo_mode);
                 tail.reset_state();
             }
-            self.graph_dirty |= tail.apply_if_changed(b.ty, frequency, gain_db + tail_db, q, b.slope_db);
+            self.graph_band_dirty[i] |= tail.apply_if_changed(b.ty, frequency, gain_db + tail_db, q, b.slope_db);
         }
-        self.graph_dirty |= changed;
+        self.graph_band_dirty[i] |= changed;
         changed
     }
 
@@ -832,16 +835,18 @@ impl Engine {
         }
         self.delay_l[self.delay_write] = l;
         self.delay_r[self.delay_write] = r;
-        self.delay_write = (self.delay_write + 1) % self.delay_l.len();
+        // The wrap of `% len` without a division per sample: the write index stays below len.
+        self.delay_write = if self.delay_write + 1 == self.delay_l.len() { 0 } else { self.delay_write + 1 };
     }
 
+    /// `write` is `delay_write`, below `line.len()`, so the index before the wrap is at least -len.
     fn read_line(line: &[f32], write: usize, delay: usize) -> f32 {
         if line.is_empty() {
             return 0.0;
         }
         let len = line.len() as i64;
         let age = (delay as i64).clamp(0, len - 1);
-        let mut idx = (write as i64 - 1 - age) % len;
+        let mut idx = write as i64 - 1 - age;
         if idx < 0 {
             idx += len;
         }
@@ -1240,6 +1245,9 @@ impl Engine {
         } else {
             self.targets_applied = false;
             self.bands_settled = false;
+            // Each band's design inputs at the last interval. Nothing else designs the bands
+            // during this loop, and design_band_pair returns at once for inputs it has seen last.
+            let mut designed: [Option<[u32; 5]>; NUM_BANDS] = [None; NUM_BANDS];
             let mut pos = 0;
             while pos < n {
                 let count = CONTROL_INTERVAL.min(n - pos);
@@ -1266,7 +1274,13 @@ impl Engine {
                     let frequency = if s.log_frequency.is_smoothing() { s.log_frequency.current().exp() } else { rm::clamp_frequency(b.frequency, sr) };
                     let q = if s.log_q.is_smoothing() { s.log_q.current().exp() } else { rm::clamp_q(b.q) };
                     let gain = (if s.gain_db.is_smoothing() { s.gain_db.current() } else { b.gain_db }) + gain_offset[i];
-                    if self.design_band_pair(i, &b, frequency, gain, q, s.split_trans_db.current(), s.split_tail_db.current()) {
+                    let (trans, tail) = (s.split_trans_db.current(), s.split_tail_db.current());
+                    let inputs = [frequency, gain, q, trans, tail].map(f32::to_bits);
+                    if designed[i] == Some(inputs) {
+                        continue;
+                    }
+                    designed[i] = Some(inputs);
+                    if self.design_band_pair(i, &b, frequency, gain, q, trans, tail) {
                         self.shared.design_updates.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -1853,13 +1867,19 @@ impl Engine {
         self.shared.lp_designs.store(self.linear_phase.completed_designs(), Ordering::Relaxed);
         // Unchanged inputs rebuild the same snapshot; republish it only if someone else (the other
         // engine, the editor's idle graph) published since.
-        if !self.graph_dirty && self.shared.graph_generation.load(Ordering::Acquire) == self.graph_seen {
+        let all = self.graph_dirty;
+        if !all && !self.graph_band_dirty.contains(&true) && self.shared.graph_generation.load(Ordering::Acquire) == self.graph_seen {
             return;
         }
         self.graph_dirty = false;
+        let dirty = std::mem::replace(&mut self.graph_band_dirty, [false; NUM_BANDS]);
         let snap = &mut self.graph_scratch;
         snap.sample_rate = self.current_sample_rate;
         for i in 0..NUM_BANDS {
+            // The values and every other design are as the last build left them.
+            if !all && !dirty[i] {
+                continue;
+            }
             let b = &params[i];
             let d = &mut snap.bands[i];
             d.commanded_active = b.active;
