@@ -2,7 +2,7 @@
 //! disabled items, separators, section headers and cascading submenus.
 
 use super::gfx::{self, Align, R};
-use super::theme::alpha;
+use super::theme::{self, alpha, Palette};
 use openplugin::dri::goodlookindri::color::Color as C;
 use openplugin::dri::goodlookindri::scene::{Point, Scene};
 
@@ -48,9 +48,9 @@ impl Menu {
     }
 }
 
-const ROW: f32 = 22.0;
+const ROW: f32 = 24.0;
 const SEP: f32 = 9.0;
-const FONT: f32 = 12.5;
+const FONT: f32 = 12.0;
 
 fn item_h(i: &Item) -> f32 {
     match i {
@@ -88,18 +88,18 @@ fn layout(menu: &Menu, x: f32, y: f32, bounds: R) -> R {
     (x, y, w, h.min(bounds.3 - 4.0))
 }
 
-fn draw_row(s: &mut Scene, row: R, label: &str, ticked: bool, enabled: bool, sub: bool, hover: bool) {
+fn draw_row(s: &mut Scene, p: &Palette, row: R, label: &str, ticked: bool, enabled: bool, sub: bool, hover: bool) {
     let h = row.3;
     let hot = hover && enabled;
     if hot {
-        gfx::fill_round(s, row, 3.0, C(0xff1d9fc6));
+        gfx::fill_round(s, row, 4.0, p.menu_hover);
     }
     let ink = if !enabled {
-        C(0xff5f6a70)
+        p.menu_dim
     } else if hot {
         C(0xffffffff)
     } else {
-        C(0xffe6edf0)
+        p.menu_text
     };
     if ticked {
         gfx::text(s, (row.0 + 6.0, row.1, 14.0, h), "\u{2713}", FONT, ink, Align::Left);
@@ -171,24 +171,23 @@ impl Open {
     }
 
     pub fn paint(&self, s: &mut Scene) {
+        let p = theme::get();
         for lv in &self.levels {
             let r = lv.rect;
-            s.shadow_round(gfx::rect(r), 4.0, 8.0, alpha(C(0xff000000), 0.5));
-            gfx::fill_round(s, r, 4.0, C(0xff1b2125));
-            gfx::stroke_round(s, r, 4.0, C(0xff3a454c), 1.0);
+            s.shadow_round(gfx::rect((r.0, r.1 + 3.0, r.2, r.3)), 6.0, 10.0, alpha(C(0xff000000), if p.light { 0.18 } else { 0.4 }));
+            gfx::plate(s, r, 6.0, p.menu_bg, p.menu_border, 1.0);
             let mut top = r.1 + 4.0;
             for (i, it) in lv.menu.items.iter().enumerate() {
                 let h = item_h(it);
-                let row = (r.0 + 2.0, top, r.2 - 4.0, h);
+                let row = (r.0 + 4.0, top, r.2 - 8.0, h);
                 match it {
-                    Item::Separator => gfx::hline(s, top + h * 0.5, r.0 + 8.0, r.0 + r.2 - 8.0, C(0xff38434a)),
-                    Item::Header(label) => gfx::text(s, (row.0 + 10.0, row.1, row.2 - 20.0, h), label, 11.0, C(0xff8a949b), Align::Left),
-                    Item::Action { label, ticked, enabled, .. } => draw_row(s, row, label, *ticked, *enabled, false, lv.hover == Some(i)),
-                    Item::Sub { label, enabled, .. } => draw_row(s, row, label, false, *enabled, true, lv.hover == Some(i)),
+                    Item::Separator => gfx::hline(s, (top + h * 0.5).floor(), r.0 + 8.0, r.0 + r.2 - 8.0, p.menu_border),
+                    Item::Header(label) => gfx::text(s, (row.0 + 8.0, row.1, row.2 - 16.0, h), label, 11.0, p.menu_dim, Align::Left),
+                    Item::Action { label, ticked, enabled, .. } => draw_row(s, &p, row, label, *ticked, *enabled, false, lv.hover == Some(i)),
+                    Item::Sub { label, enabled, .. } => draw_row(s, &p, row, label, false, *enabled, true, lv.hover == Some(i)),
                 }
                 top += h;
             }
         }
     }
-
 }
