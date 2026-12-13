@@ -855,6 +855,17 @@ impl<K: Kernel> Slot<'_, K> {
         for (k, m) in self.m.iter().enumerate() {
             let Some(m) = m else { continue };
             let Some((l, r)) = io[m.chain & 1].as_mut() else { continue };
+            // Plain input the identity stages passed through: a wet mix of it with itself gives
+            // it back (x + w * +0, w finite), so only a mid/side decode changes the samples.
+            if !ran && m.ramp.iter().flatten().all(|(s, e)| s.abs() <= 1.0e3 && e.abs() <= 1.0e3) {
+                if !matches!(m.mode, StereoMode::Stereo | StereoMode::Left | StereoMode::Right) {
+                    l[span.clone()].iter_mut().zip(&mut r[span.clone()]).for_each(|(l, r)| {
+                        let (m, s) = (0.5 * (*l + *r), 0.5 * (*l - *r));
+                        (*l, *r) = (m + s, m - s);
+                    });
+                }
+                continue;
+            }
             let wet = match &self.m {
                 [Some(a), _] if self.paired => ran.then(|| (&*a.x(span.clone()), Some(k))),
                 _ => (ran && m.stages > 0).then(|| (&*m.x(span.clone()), None)),
