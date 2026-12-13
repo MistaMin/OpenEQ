@@ -44,6 +44,8 @@ struct Scenario {
     events: Vec<(usize, Ev)>,
     nan: bool,
     offline: bool,
+    /// Signed zeros and subnormals in the input (see `special`).
+    special: bool,
 }
 
 const MIXED: [usize; 12] = [64, 1, 333, 512, 7, 1000, 2048, 32, 128, 256, 4096, 96];
@@ -75,7 +77,7 @@ fn pattern(sizes: &[usize], seconds: f32, rate: f32) -> Vec<usize> {
 }
 
 fn sc(name: &str, rate: f32, ch: usize, sidechain: usize, blocks: Vec<usize>, setup: Vec<(usize, f32)>) -> Scenario {
-    Scenario { name: name.into(), rate, ch, sc: sidechain, blocks, setup, events: Vec::new(), nan: false, offline: false }
+    Scenario { name: name.into(), rate, ch, sc: sidechain, blocks, setup, events: Vec::new(), nan: false, offline: false, special: false }
 }
 
 /// All bands off, then the given bands on.
@@ -439,6 +441,39 @@ fn scenarios() -> Vec<Scenario> {
 
     // Every band off: the fixed cost of a block (sanitizing, meters, analyzers, hand-off).
     v.push(sc("idle/48k/64/st+sc2", a48, 2, 2, fixed(64, 1.0, a48), only(&[])));
+
+    // 0 dB bands in every placement, fading and changing, over signed zeros and subnormals: what
+    // the band chain may pass through unfiltered and what it must not.
+    let zero: Vec<Vec<(usize, f32)>> = (0..12)
+        .map(|k| {
+            let (ty, gain) = [(0, 0.0), (1, 0.0), (2, 0.0), (0, 0.0), (9, 0.0), (0, 0.0), (0, 4.0), (7, 0.0), (0, 0.0), (11, 0.0), (1, 0.0), (0, 0.0)][k];
+            band(k, ty, log_freq(k, 12, 60.0, 12000.0), gain, [0.7, 1.0, 2.0][k % 3], &[(bk::STEREO, (k % 6) as f32), (bk::PAN, [0.0, -40.0, 70.0, 100.0, -100.0, 25.0][k % 6])])
+        })
+        .collect();
+    let mut s = sc("zero-db/48k/mixed/st+sc2", a48, 2, 2, mixed(1.2, a48), only(&zero));
+    s.special = true;
+    for k in 0..12 {
+        let (at, b) = (3 + 6 * k, (k * 5) % 12);
+        s.events.push((at, Ev::Set(bp(b, bk::ACTIVE), 0.0)));
+        s.events.push((at + 1, Ev::Set(bp(3, bk::GAIN), if k % 2 == 0 { 2.5 } else { 0.0 })));
+        s.events.push((at + 2, Ev::Set(bp(b, bk::ACTIVE), 1.0)));
+        if k % 4 == 2 {
+            s.events.push((at + 3, Ev::Set(bp(b, bk::SOLO), 1.0)));
+            s.events.push((at + 5, Ev::Set(bp(b, bk::SOLO), 0.0)));
+        }
+        if k % 3 == 1 {
+            s.events.push((at + 4, Ev::Set(bp(5, bk::STEREO), (k % 6) as f32)));
+        }
+    }
+    s.events.push((40, Ev::Set(g::BYPASS, 1.0)));
+    s.events.push((47, Ev::Set(g::BYPASS, 0.0)));
+    v.push(s.clone());
+    s.name = "zero-db/44k/small/mono".into();
+    s.rate = a44;
+    s.ch = 1;
+    s.sc = 0;
+    s.blocks = small(0.6, a44);
+    v.push(s);
     v
 }
 
@@ -467,6 +502,18 @@ fn input(t: usize, c: usize, rate: f32, nan: bool) -> f32 {
         4 => 0.95 * n.signum() * n.abs().sqrt(),
         5 => 1.0e-4 * n,
         _ => (0.3 * (2.0 * std::f64::consts::PI * 1000.0 * sec).sin()) as f32 + 0.05 * n,
+    }
+}
+
+/// `x` with runs of -0, subnormals, and tiny normals whose mid/side difference underflows.
+fn special(t: usize, c: usize, x: f32) -> f32 {
+    match (t + 31 * c) % 2003 {
+        0..=299 => -0.0,
+        300..=339 => [1.4e-38, 1.5e-38][c % 2],
+        340..=379 => [1.0e-40, -3.0e-41, 0.0, -0.0][t % 4],
+        _ if t % 53 == 5 => [1.0e-40, -1.0e-40][c % 2],
+        _ if t % 97 == 3 => -0.0,
+        _ => x,
     }
 }
 
@@ -596,6 +643,9 @@ fn run(s: &Scenario) -> Vec<Row> {
         for (c, buf) in io.iter_mut().enumerate() {
             for (i, x) in buf[..n].iter_mut().enumerate() {
                 *x = input(t + i, c, rate, s.nan);
+                if s.special {
+                    *x = special(t + i, c, *x);
+                }
             }
         }
         for (c, buf) in sides.iter_mut().enumerate() {
