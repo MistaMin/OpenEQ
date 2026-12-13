@@ -232,6 +232,7 @@ impl LaneBiquad {
         (f.s1, f.s2) = (self.s1[lane], self.s2[lane]);
     }
     /// `FloatBiquad::tick` in every lane.
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     #[inline(always)]
     fn tick(&mut self, x: [f32; 4]) -> [f32; 4] {
         let [b0, b1, b2, a1, a2] = self.c;
@@ -265,18 +266,21 @@ struct LaneDetector {
 }
 
 /// `if mask { a } else { b }` in each lane, bit for bit.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 #[inline(always)]
 fn select(mask: [u32; 4], a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     std::array::from_fn(|l| f32::from_bits((a[l].to_bits() & mask[l]) | (b[l].to_bits() & !mask[l])))
 }
 
 /// The level of a mix from its two channels (`fill_lane`): Energy's, or the first's magnitude.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 #[inline(always)]
 fn lane_level(energy: [u32; 4], a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     select(energy, std::array::from_fn(|l| (0.5 * (a[l] * a[l] + b[l] * b[l])).sqrt()), a.map(f32::abs))
 }
 
 /// One step of a follower in each lane: coefficient `rise` when the level is above it, else `fall`.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 #[inline(always)]
 fn follow(state: [f32; 4], level: [f32; 4], rise: [f32; 4], fall: [f32; 4]) -> [f32; 4] {
     std::array::from_fn(|l| {
@@ -285,6 +289,7 @@ fn follow(state: [f32; 4], level: [f32; 4], rise: [f32; 4], fall: [f32; 4]) -> [
     })
 }
 
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 impl LaneDetector {
     /// Each sample holds, lane-major, the trigger channels and the reference channels.
     fn run(&mut self, samples: &[[[f32; 4]; 4]]) {
@@ -295,6 +300,102 @@ impl LaneDetector {
             let (za, zb) = (self.relative[0].tick(x[2]), self.relative[1].tick(x[3]));
             let rlv = lane_level(self.rel_energy, select(self.rel_band, za, x[2]), select(self.rel_band, zb, x[3]));
             self.reference = follow(self.reference, rlv, self.reference_coeff, self.reference_coeff);
+        }
+    }
+}
+
+/// `LaneDetector::run` in NEON registers. Kept in arrays, the state's lanes compile to lane moves
+/// and stack spills between samples, which made the loop half again as slow. Each instruction does
+/// the scalar operation of `advance` in every lane, with the operands in the same order.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon {
+    use super::{LaneBiquad, LaneDetector};
+    use std::arch::aarch64::{float32x4_t, uint32x4_t, vabsq_f32, vaddq_f32, vbslq_f32, vcgtq_f32, vdupq_n_f32, vld1q_f32, vld1q_u32, vmulq_f32, vsqrtq_f32, vst1q_f32, vsubq_f32};
+
+    fn load(a: &[f32; 4]) -> float32x4_t {
+        // SAFETY: reads the four floats of `a`; the build enables neon (this module's cfg).
+        unsafe { vld1q_f32(a.as_ptr()) }
+    }
+
+    fn load_mask(a: &[u32; 4]) -> uint32x4_t {
+        // SAFETY: reads the four words of `a`; the build enables neon.
+        unsafe { vld1q_u32(a.as_ptr()) }
+    }
+
+    fn store(a: &mut [f32; 4], v: float32x4_t) {
+        // SAFETY: writes the four floats of `a`; the build enables neon.
+        unsafe { vst1q_f32(a.as_mut_ptr(), v) }
+    }
+
+    struct Biquad {
+        c: [float32x4_t; 5],
+        s1: float32x4_t,
+        s2: float32x4_t,
+    }
+
+    impl Biquad {
+        fn new(f: &LaneBiquad) -> Self {
+            Self { c: f.c.each_ref().map(load), s1: load(&f.s1), s2: load(&f.s2) }
+        }
+        /// `FloatBiquad::tick` in every lane.
+        #[target_feature(enable = "neon")]
+        #[inline]
+        fn tick(&mut self, x: float32x4_t) -> float32x4_t {
+            let [b0, b1, b2, a1, a2] = self.c;
+            let out = vaddq_f32(vmulq_f32(x, b0), self.s1);
+            self.s1 = vaddq_f32(vsubq_f32(vmulq_f32(x, b1), vmulq_f32(out, a1)), self.s2);
+            self.s2 = vsubq_f32(vmulq_f32(x, b2), vmulq_f32(out, a2));
+            out
+        }
+    }
+
+    /// The level of a mix from its two channels (`fill_lane`): Energy's, or the first's magnitude.
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn level(energy: uint32x4_t, a: float32x4_t, b: float32x4_t) -> float32x4_t {
+        let power = vmulq_f32(vdupq_n_f32(0.5), vaddq_f32(vmulq_f32(a, a), vmulq_f32(b, b)));
+        vbslq_f32(energy, vsqrtq_f32(power), vabsq_f32(a))
+    }
+
+    /// One step of a follower in each lane: coefficient `rise` when the level is above it, else `fall`.
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn follow(state: float32x4_t, level: float32x4_t, rise: float32x4_t, fall: float32x4_t) -> float32x4_t {
+        let c = vbslq_f32(vcgtq_f32(level, state), rise, fall);
+        vaddq_f32(level, vmulq_f32(c, vsubq_f32(state, level)))
+    }
+
+    #[target_feature(enable = "neon")]
+    fn run_neon(d: &mut LaneDetector, samples: &[[[f32; 4]; 4]]) {
+        let mut trigger = d.trigger.each_ref().map(Biquad::new);
+        let mut relative = d.relative.each_ref().map(Biquad::new);
+        let [mut envelope, mut fast_envelope, mut reference] = [&d.envelope, &d.fast_envelope, &d.reference].map(load);
+        let [attack, release, fast_attack, reference_coeff] = [&d.attack, &d.release, &d.fast_attack, &d.reference_coeff].map(load);
+        let [energy, rel_band, rel_energy] = [&d.energy, &d.rel_band, &d.rel_energy].map(load_mask);
+        for x in samples {
+            let [t0, t1, r0, r1] = x.each_ref().map(load);
+            let lv = level(energy, trigger[0].tick(t0), trigger[1].tick(t1));
+            envelope = follow(envelope, lv, attack, release);
+            fast_envelope = follow(fast_envelope, lv, fast_attack, release);
+            let (za, zb) = (relative[0].tick(r0), relative[1].tick(r1));
+            let rlv = level(rel_energy, vbslq_f32(rel_band, za, r0), vbslq_f32(rel_band, zb, r1));
+            // `advance`'s reference step: one coefficient either way.
+            reference = vaddq_f32(rlv, vmulq_f32(reference_coeff, vsubq_f32(reference, rlv)));
+        }
+        for (b, f) in trigger.iter().chain(&relative).zip(d.trigger.iter_mut().chain(&mut d.relative)) {
+            store(&mut f.s1, b.s1);
+            store(&mut f.s2, b.s2);
+        }
+        store(&mut d.envelope, envelope);
+        store(&mut d.fast_envelope, fast_envelope);
+        store(&mut d.reference, reference);
+    }
+
+    impl LaneDetector {
+        /// Each sample holds, lane-major, the trigger channels and the reference channels.
+        pub(super) fn run(&mut self, samples: &[[[f32; 4]; 4]]) {
+            // SAFETY: the build enables neon (this module's cfg), so the CPU running it has it.
+            unsafe { run_neon(self, samples) }
         }
     }
 }
@@ -565,6 +666,83 @@ impl DynamicsEngine {
             depth.min(s.range_db)
         } else {
             (-depth).max(s.range_db)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_bits(e: &DynamicsEngine) -> Vec<u32> {
+        let filters = e.filters.iter().chain(&e.relative_filters).flat_map(|f| [f.s1, f.s2]);
+        [e.envelope, e.fast_envelope, e.reference, e.gain_level, e.last_threshold_db].into_iter().chain(filters).map(f32::to_bits).collect()
+    }
+
+    /// `advance_lanes` gives every band the gain offset and the state `advance` gives it, bit for
+    /// bit, across mixes, sidechains, relative bands, settings, levels and span lengths.
+    #[test]
+    fn lanes_match_advance_bit_for_bit() {
+        let mut seed = 0x2545_f491_u32;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize
+        };
+        let mixes = [Mix::Energy, Mix::Left, Mix::Right, Mix::Mid, Mix::Side];
+        let filters = [(80.0, 0.7), (1000.0, 3.0), (9000.0, 12.0)];
+        for case in 0..60 {
+            let count = 1 + case % 4;
+            let setup: Vec<_> = (0..count)
+                .map(|_| {
+                    let s = Settings {
+                        attack_ms: [0.0, 1.0, 15.0, 80.0][rand() % 4],
+                        release_ms: [5.0, 150.0, 900.0][rand() % 3],
+                        transient_percent: [0.0, 40.0, 100.0][rand() % 3],
+                        automatic: rand() % 3 == 0,
+                        relative_percent: [0.0, 50.0][rand() % 2],
+                        relative_free: rand() % 2 == 0,
+                        ..Settings::default()
+                    };
+                    (s, mixes[rand() % 5], mixes[rand() % 5], rand() % 3, filters[rand() % 3], filters[rand() % 3])
+                })
+                .collect();
+            let engines = || -> Vec<DynamicsEngine> {
+                let new = |&(_, _, _, _, (tf, tq), (rf, rq))| {
+                    let mut e = DynamicsEngine::default();
+                    e.prepare(48000.0, 128);
+                    e.set_trigger_filter(tf, tq);
+                    e.set_relative_filter(rf, rq);
+                    e
+                };
+                setup.iter().map(new).collect()
+            };
+            let (mut lanes, mut single) = (engines(), engines());
+            for n in [64, 17, 1, 100, 64, 3] {
+                let gain = [0.0, 1.0e-6, 1.0e-3, 0.3, 10.0][rand() % 5];
+                let signal: Vec<Vec<f32>> = (0..4 * count).map(|_| (0..n).map(|_| gain * (rand() as f32 / u32::MAX as f32 - 0.5)).collect()).collect();
+                let bands: Vec<_> = setup
+                    .iter()
+                    .zip(signal.chunks(4))
+                    .enumerate()
+                    .map(|(k, (&(s, mix, rel_mix, sidechain, _, _), ch))| {
+                        let (rel_left, rel_right) = match sidechain {
+                            0 => (None, None),
+                            1 => (Some(&ch[2][..]), Some(&ch[3][..])),
+                            _ => (Some(&ch[2][..]), None),
+                        };
+                        (k, Inputs { left: &ch[0], right: &ch[1], mix, rel_left, rel_right, rel_mix }, s)
+                    })
+                    .collect();
+                let mut out = [0.0; 4];
+                DynamicsEngine::advance_lanes(&mut lanes, &bands, &mut out);
+                for ((k, x, s), o) in bands.iter().zip(out) {
+                    let want = single[*k].advance(Some(x.left), Some(x.right), n, x.mix, x.rel_left, x.rel_right, x.rel_mix, s);
+                    assert_eq!(o.to_bits(), want.to_bits(), "case {case}, span {n}, band {k}");
+                    assert_eq!(state_bits(&lanes[*k]), state_bits(&single[*k]), "case {case}, span {n}, band {k}");
+                }
+            }
         }
     }
 }
