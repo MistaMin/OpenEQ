@@ -160,12 +160,6 @@ macro_rules! read_methods {
         fn dyn_threshold_db(&self, band: usize) -> f32 {
             self.e().sh().map(|s| s.dyn_threshold_db[band].load()).unwrap_or(-24.0)
         }
-        fn restriction_notice(&self) -> String {
-            self.e().restriction_notice()
-        }
-        fn monitor_mode(&self) -> i32 {
-            self.e().sh().map(|s| s.monitor_mode.load(Ordering::Relaxed)).unwrap_or(0)
-        }
         fn spectrum_source(&self) -> i32 {
             self.e().sh().map(|s| s.spectrum_source.load(Ordering::Relaxed)).unwrap_or(0)
         }

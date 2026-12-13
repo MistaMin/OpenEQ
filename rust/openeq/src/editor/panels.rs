@@ -206,7 +206,7 @@ fn inner(card: R) -> R {
 
 /// A switch in a card's title row, `off` in from the card's right edge.
 fn header_switch(card: R, off: f32, w: f32) -> R {
-    (card.0 + card.2 - 5.0 - off - w, card.1 + 3.0, w, 22.0)
+    (card.0 + card.2 - 5.0 - off - w, card.1 + 2.0, w, 20.0)
 }
 
 /// Cards side by side, each as wide as its count of knobs needs, so every knob of the row gets one size.

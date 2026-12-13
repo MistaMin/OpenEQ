@@ -186,7 +186,7 @@ impl<'a> Ui<'a> {
     }
 
     /// `knob` with a smaller title and value pill, for tight cells.
-    #[allow(clippy::too_many_arguments, dead_code)]
+    #[allow(clippy::too_many_arguments)]
     pub fn compact_knob(&mut self, s: &mut Scene, cell: R, param: usize, label: &str, kind: Kind, accent: C, enabled: bool, tip: &str) {
         self.dial(s, cell, param, label, kind, accent, enabled, tip, (12.0, 9.0, 14.0, 9.5));
     }
@@ -266,14 +266,8 @@ impl<'a> Ui<'a> {
         self.pill(s, r, label, on, accent, enabled, Hit::Toggle { param }, tip);
     }
 
-    /// A choice key with its label on the left (CycleButton): 56 wide when `horizontal`, else 62.
+    /// A choice key: label (as wide as its text), the current choice and a caret.
     #[allow(clippy::too_many_arguments)]
-    pub fn cycle(&mut self, s: &mut Scene, r: R, param: usize, label: &str, horizontal: bool, grouped: bool, enabled: bool, tag: i32, tip: &str) {
-        self.choice(s, r, param, label, Some(if horizontal { 56.0 } else { 62.0 }), grouped, enabled, tag, tip);
-    }
-
-    /// `cycle` with the label only as wide as its text.
-    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn inline_choice(&mut self, s: &mut Scene, r: R, param: usize, label: &str, grouped: bool, enabled: bool, tag: i32, tip: &str) {
         self.choice(s, r, param, label, None, grouped, enabled, tag, tip);
     }
@@ -328,13 +322,12 @@ impl<'a> Ui<'a> {
         gfx::hline(s, (r.1 + 24.0).round(), r.0 + 1.0, r.0 + r.2 - 1.0, self.p.border_subtle);
     }
 
-    #[allow(dead_code)]
     pub fn card(&mut self, s: &mut Scene, r: R, title: &str, accent: C, badge: &str) {
         self.section(s, r, title, accent, badge);
     }
 
     /// A value on a slim rail: a micro label over the value, with a knob's drag, wheel and typed entry.
-    #[allow(clippy::too_many_arguments, dead_code)]
+    #[allow(clippy::too_many_arguments)]
     pub fn mini_value_pill(&mut self, s: &mut Scene, r: R, param: usize, label: &str, kind: Kind, accent: C, enabled: bool, tip: &str) {
         let value = format(kind, self.values.get(param).copied().unwrap_or(0.0));
         let hot = enabled && (self.hot(r) || self.turning(param));
@@ -355,7 +348,7 @@ impl<'a> Ui<'a> {
     }
 
     /// A dock tab. `dot` marks a tab whose feature is in use.
-    #[allow(clippy::too_many_arguments, dead_code)]
+    #[allow(clippy::too_many_arguments)]
     pub fn tab_pill(&mut self, s: &mut Scene, r: R, label: &str, active: bool, dot: Option<C>, accent: C, id: i32, tip: &str) {
         let (fill, edge, ink) = if active {
             (alpha(accent, 0.22), alpha(theme::accent_text(accent, 0.0), 0.75), self.p.text_bright)
@@ -379,7 +372,7 @@ impl<'a> Ui<'a> {
     }
 
     /// A band on the quick strip: its colour, number and a short label, with D and S pips for dynamics and split.
-    #[allow(clippy::too_many_arguments, dead_code)]
+    #[allow(clippy::too_many_arguments)]
     pub fn band_chip(&mut self, s: &mut Scene, r: R, num: usize, label: &str, band_col: C, active: bool, selected: bool, has_dyn: bool, has_split: bool, id: i32, tip: &str) {
         let hot = self.hot(r);
         if selected {
@@ -414,8 +407,6 @@ pub struct Meter {
     held: [f32; 2],
     age: [i32; 2],
 }
-
-pub const METER_WIDTH: f32 = 48.0;
 
 fn g2db(g: f32, floor: f32) -> f32 {
     if g > 0.0 {
@@ -626,7 +617,7 @@ mod tests {
         let texts = |w: f32| {
             let mut s = Scene::new();
             Meter::default().paint(&mut s, &p, (0.0, 0.0, w, 200.0), 0.5, false);
-            assert!(holds_text(&s, (0.0, 0.0, w.max(METER_WIDTH), 200.0)));
+            assert!(holds_text(&s, (0.0, 0.0, w.max(48.0), 200.0)));
             runs(&s).len()
         };
         assert_eq!(texts(26.0), 1);

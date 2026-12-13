@@ -406,8 +406,6 @@ fn rail(s: &mut Scene, ui: &mut Ui, r: R, title: &str, foot: f32, clear: i32, ti
     let foot = gfx::reduced(take_bottom(&mut b, foot), 2.0, 2.0);
     let m = gfx::reduced(b, 0.0, 2.0);
     // The meter's readout and two bars take 26 points; the caller clips its dB scale away.
-    // shortcut: METER_WIDTH (readout, bars and scale) is unused by the slim rails, drop it with widgets.rs's next change.
-    let _ = super::widgets::METER_WIDTH;
     let meter = (m.0 + ((m.2 - 26.0) * 0.5).max(0.0), m.1, m.2.min(26.0), m.3);
     ui.add_button_region(Meter::readout_area(meter), clear, tip);
     (meter, foot)
@@ -445,13 +443,15 @@ fn labelled_choice(s: &mut Scene, ui: &mut Ui, r: R, param: usize, label: &str, 
 fn paint_engine_popover(s: &mut Scene, ui: &mut Ui, r: R) {
     let mut b = popover(s, ui, r, "DSP ENGINE", B_ENGINE);
     let acc = ui.p.accent_primary;
-    // Precision and rate: two switches in the card's title row.
+    // Precision and rate: single-row bar (no body below, so no card header divider).
     let c1 = take_top(&mut b, 34.0);
-    ui.card(s, c1, "PRECISION & RATE", acc, "");
-    let mut sw = (c1.0, c1.1 + 1.0, c1.2 - 8.0, 26.0);
-    ui.toggle(s, take_right(&mut sw, 56.0), g::ULTRA_PRECISION, "117-BIT", acc, true, "117-bit ultra-high precision: double-double filter state. Costs more CPU. Saved with the session.");
-    take_right(&mut sw, 4.0);
-    ui.toggle(s, take_right(&mut sw, 88.0), g::OVERSAMPLE2X, "2x OVERSAMPLE", acc, true, "2x oversampling: the processing runs at twice the rate. Reports its latency. Costs more CPU.");
+    gfx::panel(s, &ui.p, c1);
+    gfx::fill_round(s, (c1.0 + 8.0, c1.1 + (c1.3 - 12.0) * 0.5, 2.5, 12.0), 1.25, super::theme::accent_text(acc, 0.0));
+    gfx::fit_text(s, (c1.0 + 16.0, c1.1, (c1.2 - 170.0).max(0.0), c1.3), "PRECISION & RATE", 10.0, 9.0, ui.p.text_bright, Align::Left);
+    let mut sw = (c1.0, c1.1 + 4.0, c1.2 - 6.0, c1.3 - 8.0);
+    ui.toggle(s, take_right(&mut sw, 60.0), g::ULTRA_PRECISION, "117-BIT", acc, true, "117-bit ultra-high precision: double-double filter state. Costs more CPU. Saved with the session.");
+    take_right(&mut sw, 2.0);
+    ui.toggle(s, take_right(&mut sw, 92.0), g::OVERSAMPLE2X, "2x OVERSAMPLE", acc, true, "2x oversampling: the processing runs at twice the rate. Reports its latency. Costs more CPU.");
     take_top(&mut b, 6.0);
     let c2 = take_top(&mut b, 72.0);
     ui.card(s, c2, "PHASE & LINEAR PHASE", acc, "");
@@ -498,7 +498,7 @@ fn paint_io_popover(s: &mut Scene, ui: &mut Ui, r: R) {
     let h = (b.3 - 12.0) / 3.0;
     let c = take_top(&mut b, h);
     ui.card(s, c, "LEVEL", out, "");
-    ui.toggle(s, (c.0 + c.2 - 92.0, c.1 + 1.0, 84.0, 26.0), g::AUTO_GAIN, "AUTO GAIN", out, true, "Auto gain: compensates the level change of the EQ curve");
+    ui.toggle(s, (c.0 + c.2 - 92.0, c.1 + 2.0, 84.0, 20.0), g::AUTO_GAIN, "AUTO GAIN", out, true, "Auto gain: compensates the level change of the EQ curve");
     card_knobs(s, ui, c, &[
         (g::INPUT_GAIN, "TRIM", Kind::Gain, out, "Input trim, applied before the EQ and the analyzer (-24 dB to +24 dB)"),
         (g::OUTPUT_GAIN, "OUTPUT", Kind::Gain, C(0xff35c6f0), "Output gain"),

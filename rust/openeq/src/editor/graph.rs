@@ -101,12 +101,6 @@ pub trait Ctx {
     fn dyn_gain_db(&self, band: usize) -> f32;
     fn dyn_envelope_db(&self, band: usize) -> f32;
     fn dyn_threshold_db(&self, band: usize) -> f32;
-    // shortcut: unused since the window paints the one status notice; kept for read_methods! in
-    // actions.rs, drop both there and here when that file is next edited.
-    #[allow(dead_code)]
-    fn restriction_notice(&self) -> String;
-    #[allow(dead_code)]
-    fn monitor_mode(&self) -> i32;
     fn spectrum_source(&self) -> i32;
 }
 

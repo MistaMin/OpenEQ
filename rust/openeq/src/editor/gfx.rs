@@ -100,10 +100,6 @@ pub fn fill_round(s: &mut Scene, r: R, radius: f32, colour: C) {
     s.fill_round(rect(r), radius, colour, colour, true);
 }
 
-pub fn gradient_round(s: &mut Scene, r: R, radius: f32, top: C, bottom: C) {
-    s.fill_round(rect(r), radius, top, bottom, true);
-}
-
 pub fn stroke_round(s: &mut Scene, r: R, radius: f32, colour: C, width: f32) {
     s.stroke_round(rect(r), radius, colour, width);
 }
