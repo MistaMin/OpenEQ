@@ -2,7 +2,7 @@
 //! `prepare`; `process` does not allocate, lock or block.
 
 use crate::dsp::dynamics::{gain_to_db, DynamicsEngine, Mix, Settings as DynSettings};
-use crate::dsp::eq_band::EqBand;
+use crate::dsp::eq_band::{EqBand, Link};
 use crate::dsp::linear_phase::{CurveRequest, LinearPhaseEngine, Target, kernel_length_for_order};
 use crate::dsp::resonance::{Focus, ResonanceEngine, Settings as ResSettings, MAX_FOCUS};
 use crate::dsp::response_model::{self as rm, DesignedBand, FilterType, GraphSnapshot, StereoMode, GRAPH_BAND_COUNT};
@@ -344,7 +344,6 @@ pub struct Engine {
 
     mid: Vec<f32>,
     side: Vec<f32>,
-    band_dry: Stereo,
     dry_input: Stereo,
     detector_scratch: Stereo,
     audition_capture: Stereo,
@@ -444,7 +443,6 @@ impl Engine {
             split_separator: SplitSeparator::default(),
             mid: Vec::new(),
             side: Vec::new(),
-            band_dry: Stereo::default(),
             dry_input: Stereo::default(),
             detector_scratch: Stereo::default(),
             audition_capture: Stereo::default(),
@@ -507,7 +505,7 @@ impl Engine {
         self.mid = vec![0.0; n];
         self.side = vec![0.0; n];
         self.mono_scratch = vec![0.0; n];
-        for s in [&mut self.band_dry, &mut self.dry_input, &mut self.detector_scratch, &mut self.audition_capture, &mut self.split_trans, &mut self.split_tonal] {
+        for s in [&mut self.dry_input, &mut self.detector_scratch, &mut self.audition_capture, &mut self.split_trans, &mut self.split_tonal] {
             *s = Stereo::new(n);
         }
         self.over_main = Stereo::new(2 * MAX_CHUNK);
@@ -1358,54 +1356,10 @@ impl Engine {
         }
     }
 
-    fn process_lane(band: &mut EqBand, dry: &mut [f32], data: &mut [f32], lane: usize, start: f32, end: f32) {
-        let n = data.len();
-        let unity = start >= 1.0 - 1.0e-6 && end >= 1.0 - 1.0e-6;
-        if unity {
-            band.process_channel(data, lane);
-            return;
-        }
-        let lane = lane.min(1);
-        dry[..n].copy_from_slice(data);
-        band.process_channel(data, lane);
-        for i in 0..n {
-            let t = (i + 1) as f32 / n as f32;
-            let m = start + (end - start) * t;
-            data[i] = dry[i] + m * (data[i] - dry[i]);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn process_lane_pair(band: &mut EqBand, dry: &mut Stereo, a: &mut [f32], b: &mut [f32], sa: f32, ea: f32, sb: f32, eb: f32) {
-        let n = a.len();
-        let ua = sa >= 1.0 - 1.0e-6 && ea >= 1.0 - 1.0e-6;
-        let ub = sb >= 1.0 - 1.0e-6 && eb >= 1.0 - 1.0e-6;
-        if !ua {
-            dry.l[..n].copy_from_slice(a);
-        }
-        if !ub {
-            dry.r[..n].copy_from_slice(b);
-        }
-        band.process_channel_pair(a, b, 0, 1);
-        let blend = |data: &mut [f32], d: &[f32], s: f32, e: f32| {
-            for i in 0..n {
-                let t = (i + 1) as f32 / n as f32;
-                let m = s + (e - s) * t;
-                data[i] = d[i] + m * (data[i] - d[i]);
-            }
-        };
-        if !ua {
-            blend(a, &dry.l, sa, ea);
-        }
-        if !ub {
-            blend(b, &dry.r, sb, eb);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_band_chain(chain: &mut [EqBand], was_dry: &mut [bool; NUM_BANDS], dry: &mut Stereo, mid: &mut [f32], side: &mut [f32], left: &mut [f32], right: Option<&mut [f32]>, mixes: &[SliceMix; NUM_BANDS]) {
-        let n = left.len();
-        let mut right = right;
+    fn run_band_chain(chain: &mut [EqBand], was_dry: &mut [bool; NUM_BANDS], left: &mut [f32], right: Option<&mut [f32]>, mixes: &[SliceMix; NUM_BANDS]) {
+        let ramp = |s: f32, e: f32| (!(s >= 1.0 - 1.0e-6 && e >= 1.0 - 1.0e-6)).then_some((s, e));
+        let mut links = [Link { band: 0, mode: StereoMode::Left, ramp: [None; 2] }; NUM_BANDS];
+        let mut count = 0;
         for i in 0..NUM_BANDS {
             let (s, e) = (mixes[i].start, mixes[i].end);
             if s <= 1.0e-6 && e <= 1.0e-6 {
@@ -1417,46 +1371,17 @@ impl Engine {
                 band.reset_state();
             }
             was_dry[i] = false;
-            let Some(r) = right.as_deref_mut() else {
-                Self::process_lane(band, &mut dry.l, left, 0, s, e);
-                continue;
+            let mode = if right.is_some() { band.stereo_mode() } else { StereoMode::Left };
+            let ramps = if matches!(mode, StereoMode::Stereo | StereoMode::MidSide) {
+                let (wa, wb) = rm::pan_weights(band.pan());
+                [ramp(s * wa as f32, e * wa as f32), ramp(s * wb as f32, e * wb as f32)]
+            } else {
+                [ramp(s, e), None]
             };
-            match band.stereo_mode() {
-                StereoMode::Stereo => {
-                    let (wl, wr) = rm::pan_weights(band.pan());
-                    Self::process_lane_pair(band, dry, left, r, s * wl as f32, e * wl as f32, s * wr as f32, e * wr as f32);
-                }
-                StereoMode::Left => Self::process_lane(band, &mut dry.l, left, 0, s, e),
-                StereoMode::Right => Self::process_lane(band, &mut dry.r, r, 1, s, e),
-                StereoMode::MidSide => {
-                    for k in 0..n {
-                        mid[k] = 0.5 * (left[k] + r[k]);
-                        side[k] = 0.5 * (left[k] - r[k]);
-                    }
-                    let (wm, ws) = rm::pan_weights(band.pan());
-                    Self::process_lane_pair(band, dry, &mut mid[..n], &mut side[..n], s * wm as f32, e * wm as f32, s * ws as f32, e * ws as f32);
-                    for k in 0..n {
-                        left[k] = mid[k] + side[k];
-                        r[k] = mid[k] - side[k];
-                    }
-                }
-                StereoMode::Mid | StereoMode::Side => {
-                    for k in 0..n {
-                        mid[k] = 0.5 * (left[k] + r[k]);
-                        side[k] = 0.5 * (left[k] - r[k]);
-                    }
-                    if band.stereo_mode() == StereoMode::Mid {
-                        Self::process_lane(band, &mut dry.l, &mut mid[..n], 0, s, e);
-                    } else {
-                        Self::process_lane(band, &mut dry.r, &mut side[..n], 1, s, e);
-                    }
-                    for k in 0..n {
-                        left[k] = mid[k] + side[k];
-                        r[k] = mid[k] - side[k];
-                    }
-                }
-            }
+            links[count] = Link { band: i, mode, ramp: ramps };
+            count += 1;
         }
+        EqBand::process_chain(chain, &links[..count], left, right);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1471,18 +1396,18 @@ impl Engine {
         if !self.split_engaged {
             let (a, b) = buf.split_at_mut(1);
             let right = if chans > 1 { Some(&mut b[0][off..off + n]) } else { None };
-            Self::run_band_chain(&mut self.bands, &mut self.band_was_dry, &mut self.band_dry, &mut self.mid, &mut self.side, &mut a[0][off..off + n], right, mixes);
+            Self::run_band_chain(&mut self.bands, &mut self.band_was_dry, &mut a[0][off..off + n], right, mixes);
             return;
         }
         {
             let Stereo { l, r } = &mut self.split_trans;
             let right = if chans > 1 { Some(&mut r[seg_pos..seg_pos + n]) } else { None };
-            Self::run_band_chain(&mut self.bands, &mut self.band_was_dry, &mut self.band_dry, &mut self.mid, &mut self.side, &mut l[seg_pos..seg_pos + n], right, mixes);
+            Self::run_band_chain(&mut self.bands, &mut self.band_was_dry, &mut l[seg_pos..seg_pos + n], right, mixes);
         }
         {
             let Stereo { l, r } = &mut self.split_tonal;
             let right = if chans > 1 { Some(&mut r[seg_pos..seg_pos + n]) } else { None };
-            Self::run_band_chain(&mut self.split_tail_bands, &mut self.tail_was_dry, &mut self.band_dry, &mut self.mid, &mut self.side, &mut l[seg_pos..seg_pos + n], right, mixes);
+            Self::run_band_chain(&mut self.split_tail_bands, &mut self.tail_was_dry, &mut l[seg_pos..seg_pos + n], right, mixes);
         }
         let solo_mode = v[g::SPLIT_SOLO] as i32;
         let tg = if solo_mode == 2 { 0.0 } else { 1.0 };
