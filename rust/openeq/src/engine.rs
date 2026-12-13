@@ -11,7 +11,7 @@ use crate::dsp::split::{Settings as SplitSettings, SplitSeparator};
 use crate::dsp::saturator::Saturator;
 use crate::params::{band as bk, bp, g, NUM_BANDS};
 use crate::shared::Shared;
-use openplugin::dsp::MinPhaseHalfband;
+use crate::dsp::halfband::Halfband;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -305,9 +305,9 @@ pub struct Engine {
     reported_latency: usize,
     pub reported_latency_base: usize,
 
-    oversampler_up: [Option<MinPhaseHalfband>; 2],
-    oversampler_down: [Option<MinPhaseHalfband>; 2],
-    sidechain_up: [Option<MinPhaseHalfband>; 2],
+    oversampler_up: [Option<Halfband>; 2],
+    oversampler_down: [Option<Halfband>; 2],
+    sidechain_up: [Option<Halfband>; 2],
     oversampler_latency: usize,
     over_main: Stereo,
     over_side: Stereo,
@@ -423,7 +423,7 @@ impl Engine {
         }
         self.over_main = Stereo::new(2 * MAX_CHUNK);
         self.over_side = Stereo::new(2 * MAX_CHUNK);
-        let design = || MinPhaseHalfband::design(host_rate.max(1.0), 0.45 * host_rate.max(1.0), 80.0).ok();
+        let design = || Halfband::design(host_rate.max(1.0), 0.45 * host_rate.max(1.0), 80.0);
         self.oversampler_up = [design(), design()];
         self.oversampler_down = [design(), design()];
         self.sidechain_up = [design(), design()];
