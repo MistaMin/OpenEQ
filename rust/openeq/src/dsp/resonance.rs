@@ -99,7 +99,9 @@ pub struct ResonanceEngine {
     transform: Option<Fft>,
     window: Vec<f32>,
     hop_scale: Vec<f32>,
-    scratch: Vec<f32>,
+    /// Each bin's first and last bin of the cuts' smoothing at the spread `spread_key` holds.
+    spread_range: Vec<(u32, u32)>,
+    spread_key: Option<u64>,
     prefix: Vec<f64>,
     /// The running sum of capped levels, apart from `prefix` so each fills while the other is read.
     capped_prefix: Vec<f64>,
@@ -137,7 +139,8 @@ impl Default for ResonanceEngine {
             transform: None,
             window: Vec::new(),
             hop_scale: Vec::new(),
-            scratch: Vec::new(),
+            spread_range: Vec::new(),
+            spread_key: None,
             prefix: Vec::new(),
             capped_prefix: Vec::new(),
             envelope_low: Vec::new(),
@@ -219,7 +222,8 @@ impl ResonanceEngine {
         }
         self.prefix = vec![0.0; bins + 1];
         self.capped_prefix = vec![0.0; bins + 1];
-        self.scratch = vec![0.0; bins];
+        self.spread_range = vec![(0, 0); bins];
+        self.spread_key = None;
         self.envelope_low = vec![0; bins];
         self.envelope_high = vec![0; bins];
         let down = 2f64.powf(-0.6);
@@ -334,12 +338,23 @@ impl ResonanceEngine {
         let half_width = s.width_octaves.max(0.05) * 0.5;
         let centre = s.centre_hz.clamp(20.0, 20000.0);
         let spread = 2f64.powf(0.5 * (0.4 + (0.03 - 0.4) * sharpness as f64)) - 1.0;
+        // The smoothing's ranges depend on the spread alone: both channels, and every frame until
+        // the sharpness moves, share them.
+        if self.spread_key != Some(spread.to_bits()) {
+            self.spread_key = Some(spread.to_bits());
+            for k in 1..bins {
+                let reach = ((k as f64 * spread).round() as i64).max(1) as usize;
+                let lo = k.saturating_sub(reach).max(1);
+                let hi = (bins - 1).min(k + reach);
+                self.spread_range[k] = (lo as u32, hi as u32);
+            }
+        }
 
         // Slices bound once, so the per-bin loops neither reload each buffer from `self` nor check
         // every index; prefix[k + 1] = prefix[k] + x becomes a running sum from prefix[0] = 0.0.
         let (primed, scale, coef, rate) = (self.detector_primed, self.magnitude_scale, self.detector_coef, self.sample_rate);
         let (lows, highs, focus) = (&self.envelope_low[..bins], &self.envelope_high[..bins], &self.focus_weight[..bins]);
-        let (prefix, capped, scratch) = (&mut self.prefix[..bins + 1], &mut self.capped_prefix[..bins + 1], &mut self.scratch[..bins]);
+        let (prefix, capped, ranges) = (&mut self.prefix[..bins + 1], &mut self.capped_prefix[..bins + 1], &self.spread_range[..bins]);
         prefix[0] = 0.0;
         capped[0] = 0.0;
         for ch in 0..channels {
@@ -390,13 +405,11 @@ impl ResonanceEngine {
                 sum += cut as f64;
                 prefix[k + 1] = sum;
             }
+            // `prefix` holds the cuts as they were: each smoothed cut can replace its own at once.
             for k in 1..bins {
-                let reach = ((k as f64 * spread).round() as i64).max(1) as usize;
-                let lo = k.saturating_sub(reach).max(1);
-                let hi = (bins - 1).min(k + reach);
-                scratch[k] = ((prefix[hi + 1] - prefix[lo]) / (hi - lo + 1) as f64) as f32;
+                let (lo, hi) = (ranges[k].0 as usize, ranges[k].1 as usize);
+                wanted[k] = ((prefix[hi + 1] - prefix[lo]) / (hi - lo + 1) as f64) as f32;
             }
-            wanted[1..].copy_from_slice(&scratch[1..]);
         }
         self.detector_primed = true;
 
@@ -579,6 +592,29 @@ fn to_left_right(a: &mut [Cf], b: &mut [Cf], bins: usize, n: usize) {
         if k > 0 && k < n / 2 {
             a[n - k] = a[k].conj();
             b[n - k] = b[k].conj();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smoothing_ranges_follow_the_sharpness() {
+        let mut e = ResonanceEngine::default();
+        e.prepare(48000.0);
+        let mut s = Settings { depth: 0.5, ..Default::default() };
+        let mut left: Vec<f32> = (0..4096).map(|i| (i as f32 * 0.07).sin() * 0.5).collect();
+        for sharpness in [0.2, 0.9, 0.2] {
+            s.sharpness = sharpness;
+            e.process(&mut left, None, 4096, &s, None, None);
+            let spread = 2f64.powf(0.5 * (0.4 + (0.03 - 0.4) * sharpness as f64)) - 1.0;
+            for k in 1..e.bins {
+                let reach = ((k as f64 * spread).round() as i64).max(1) as usize;
+                let want = (k.saturating_sub(reach).max(1) as u32, (e.bins - 1).min(k + reach) as u32);
+                assert_eq!(e.spread_range[k], want, "sharpness {sharpness}, bin {k}");
+            }
         }
     }
 }
