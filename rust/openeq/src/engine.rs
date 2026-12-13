@@ -904,7 +904,8 @@ impl Engine {
         }
         // A block of one chunk meters its input in the output meters' pass, so the two chains of
         // additions overlap: the input is kept as the meters read it, before anything changes it.
-        let late_input_meters = frames <= MAX_CHUNK;
+        // Not for an empty block (a channel shorter than `frames`), whose input meters stay as they were.
+        let late_input_meters = frames > 0 && frames <= MAX_CHUNK;
         if late_input_meters {
             for (c, ch) in io.iter().enumerate().take(chans) {
                 self.input_copy.ch(c)[..frames].copy_from_slice(&ch[..frames]);
