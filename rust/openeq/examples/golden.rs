@@ -14,6 +14,7 @@
 //! does not depend on thread timing.
 
 use openeq::OpenEQ;
+use openeq::dsp::response_model::StereoMode;
 use openeq::params::{band as bk, bp, g, NUM_BANDS};
 use openeq::shared::Shared;
 use openplugin::prelude::*;
@@ -729,6 +730,131 @@ fn bench(s: &Scenario, block: usize, iters: usize) -> (f64, f64) {
     (loads[loads.len() / 2], loads[loads.len() * 99 / 100])
 }
 
+/// The lane operations a bit-exact band chain must do per host sample in setup `s` under bench
+/// conditions, counted from the designed stages it publishes: per stage one multiply per
+/// coefficient other than 0 and +-1 and one addition per sum of two terms that can both be
+/// non-zero (9 for a second-order stage, 5 first-order, 0 identity; 117-bit precision: 5 and 11
+/// operations per multiply and addition); Stereo and MidSide bands on two lanes, the others on one;
+/// twice at 2x oversampling (the published graph's rate). The split runs every band again on its
+/// second chain; that is counted for the bands without a split (their second design is the first),
+/// not for the split bands, whose published second design may stand in for one of another length.
+/// `FLOOR_BANDS=<setup name prefix>` prints the counted stages band by band.
+fn chain_ops(s: &Scenario) -> (f64, f64) {
+    let mut p = OpenEQ::default();
+    let shared: Arc<Shared> = p.editor_state().and_then(|e| e.downcast::<Shared>().ok()).expect("OpenEQ editor state is Shared");
+    for &(i, x) in &s.setup {
+        p.set_param_index(i, x);
+    }
+    if s.offline {
+        p.set_offline(true);
+    }
+    p.prepare(48000.0, 64, 2);
+    settle(&p, &s.name);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    let mut sides = vec![vec![0.0f32; 64]; 2];
+    for k in 0..100 {
+        for c in 0..2 {
+            for i in 0..64 {
+                io[c][i] = input(k * 64 + i, c, 48000.0, false);
+                sides[c][i] = side(k * 64 + i, c, 48000.0);
+            }
+        }
+        let mut chans: Vec<&mut [f32]> = io.iter_mut().map(|b| b.as_mut_slice()).collect();
+        let sc: Vec<&[f32]> = sides.iter().map(|b| b.as_slice()).collect();
+        p.process_buses(&mut chans, Some(&sc), 64);
+        settle(&p, &s.name);
+    }
+    let ultra = s.setup.iter().any(|&(i, x)| i == g::ULTRA_PRECISION && x > 0.5);
+    let (mul, add) = if ultra { (5.0, 11.0) } else { (1.0, 1.0) };
+    let ops = |c: &[f32; 5]| {
+        let [b0, b1, b2, a1, a2] = c.map(|x| x != 0.0);
+        let muls = c.iter().filter(|x| ![0.0, 1.0, -1.0].contains(*x)).count();
+        let terms = |t: &[bool]| t.iter().filter(|&&x| x).count().saturating_sub(1);
+        let adds = terms(&[b0, b1 || a1 || b2 || a2]) + terms(&[b1, a1, b2 || a2]) + terms(&[b2, a2]);
+        muls as f64 * mul + adds as f64 * add
+    };
+    let snap = shared.graph.read();
+    let split = snap.bands.iter().any(|b| b.audible && b.split_on);
+    let mut total = 0.0;
+    for b in snap.bands.iter().filter(|b| b.audible) {
+        let lanes = if matches!(b.stereo_mode, StereoMode::Stereo | StereoMode::MidSide) { 2.0 } else { 1.0 };
+        let main: f64 = b.stages[..b.stage_count].iter().map(|st| ops(&st.c)).sum();
+        let tail = if split && !b.split_on { main } else { 0.0 };
+        total += lanes * (main + tail);
+        if std::env::var("FLOOR_BANDS").is_ok_and(|v| s.name.starts_with(v.as_str())) {
+            eprintln!("{} band ty={:?} mode={:?} n={} lanes={lanes} main={main} tail={tail} c={:?}", s.name, b.ty, b.stereo_mode, b.stage_count, b.stages[..b.stage_count].iter().map(|st| st.c).collect::<Vec<_>>());
+        }
+    }
+    // The designs' own rate: 96 kHz at 2x oversampling, where the chain runs twice per host sample.
+    assert!(snap.sample_rate == 48000.0 || snap.sample_rate == 96000.0, "{}: graph at {} Hz", s.name, snap.sample_rate);
+    (total * snap.sample_rate / 48000.0, snap.sample_rate / 48000.0)
+}
+
+/// G independent two-lane stages interleaved sample by sample (5 multiplies, 4 additions per
+/// lane, as the chain's), the best time per two-lane stage-sample in ns.
+fn stage_peak<const G: usize>(reps: usize) -> f64 {
+    const C: [f64; 5] = [0.2, 0.31, 0.17, -0.9, 0.35];
+    let mut x = vec![[[0.0f64; 2]; G]; 512];
+    let mut best = f64::MAX;
+    for _ in 0..reps {
+        for (t, v) in x.iter_mut().enumerate() {
+            *v = [[(t % 13) as f64 * 0.01 - 0.06, 0.02]; G];
+        }
+        let mut z = [[[0.0f64; 2]; 2]; G];
+        let t0 = std::time::Instant::now();
+        for v in x.iter_mut() {
+            for (x, z) in v.iter_mut().zip(&mut z) {
+                let [b0, b1, b2, a1, a2] = *std::hint::black_box(&C);
+                let out = [x[0] * b0 + z[0][0], x[1] * b0 + z[0][1]];
+                *z = [[x[0] * b1 - out[0] * a1 + z[1][0], x[1] * b1 - out[1] * a1 + z[1][1]], [x[0] * b2 - out[0] * a2, x[1] * b2 - out[1] * a2]];
+                *x = out;
+            }
+        }
+        best = best.min(t0.elapsed().as_secs_f64());
+        std::hint::black_box(&x);
+    }
+    best * 1e9 / (512 * G) as f64
+}
+
+/// The band chain's floor for every bench setup: its counted operations at this machine's
+/// measured peak, at least one stage's recurrence over the block; with `--bench-baseline` (the
+/// unoptimized build's `--bench-out`), the most any bit-exact build could gain from it.
+fn run_floor(all: &[Scenario], arg: impl Fn(&str) -> Option<String>) -> std::process::ExitCode {
+    let base: BTreeMap<String, f64> = arg("--bench-baseline")
+        .map(|path| {
+            std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("cannot read {path}: {e}"))
+                .lines()
+                .filter_map(|l| {
+                    let w: Vec<&str> = l.split_whitespace().collect();
+                    Some((format!("{} {}", w.first()?, w.get(1)?), w.get(2)?.parse().ok()?))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let reps = 1000;
+    let one = stage_peak::<1>(reps);
+    let peak = [stage_peak::<6>(reps), stage_peak::<8>(reps), stage_peak::<10>(reps), stage_peak::<12>(reps)].into_iter().fold(f64::MAX, f64::min);
+    let per_ns = 18.0 / peak;
+    println!("one stage's recurrence {one:.3} ns per sample; interleaved stages {per_ns:.2} lane-ops per ns");
+    println!("{:<16} {:>6} {:>14} {:>10} {:>10} {:>12}", "setup", "block", "lane-ops/smp", "floor us", "floor %", "base/floor");
+    let mut seen = std::collections::BTreeSet::new();
+    for s in all {
+        let key = s.name.split('/').next().unwrap_or(&s.name).to_string();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let (ops, os) = chain_ops(s);
+        for block in [64.0, 512.0] {
+            let floor_ns = if ops > 0.0 { (ops * block / per_ns).max(block * os * one) } else { 0.0 };
+            let pct = floor_ns / (block / 48000.0 * 1e9) * 100.0;
+            let ceiling = base.get(&format!("{key} {block}")).filter(|_| pct > 0.0).map(|b| format!("{:>11.1}x", b * 100.0 / pct)).unwrap_or_default();
+            println!("{:<16} {:>6} {:>14.0} {:>10.3} {:>10.4} {ceiling}", key, block, ops, floor_ns / 1000.0, pct);
+        }
+    }
+    std::process::ExitCode::SUCCESS
+}
+
 fn run_bench(all: &[Scenario], only: Option<&str>, arg: impl Fn(&str) -> Option<String>) -> std::process::ExitCode {
     const SKIP: [&str; 6] = ["mode-switch", "os-switch", "monitor", "nan", "host", "solo-toggles"];
     let iters: usize = arg("--iters").and_then(|x| x.parse().ok()).unwrap_or(1000);
@@ -779,6 +905,9 @@ fn main() -> std::process::ExitCode {
     let picked: Vec<&Scenario> = all.iter().filter(|s| only.as_ref().is_none_or(|o| s.name.contains(o.as_str()))).collect();
     if args.iter().any(|a| a == "--bench") {
         return run_bench(&all, only.as_deref(), arg);
+    }
+    if args.iter().any(|a| a == "--floor") {
+        return run_floor(&all, arg);
     }
     if args.iter().any(|a| a == "--list") {
         for s in &picked {
