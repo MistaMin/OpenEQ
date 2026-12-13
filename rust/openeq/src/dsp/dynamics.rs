@@ -29,24 +29,14 @@ impl FloatBiquad {
         self.s1 = 0.0;
         self.s2 = 0.0;
     }
-    pub fn process(&mut self, x: &mut [f32]) {
-        let [b0, b1, b2, a1, a2] = self.c;
-        let (mut l1, mut l2) = (self.s1, self.s2);
-        for v in x.iter_mut() {
-            let input = *v;
-            let out = input * b0 + l1;
-            *v = out;
-            l1 = input * b1 - out * a1 + l2;
-            l2 = input * b2 - out * a2;
+    /// The end of a block: state this small snaps to zero.
+    fn snap(&mut self) {
+        if !(self.s1 < -1.0e-8 || self.s1 > 1.0e-8) {
+            self.s1 = 0.0;
         }
-        if !(l1 < -1.0e-8 || l1 > 1.0e-8) {
-            l1 = 0.0;
+        if !(self.s2 < -1.0e-8 || self.s2 > 1.0e-8) {
+            self.s2 = 0.0;
         }
-        if !(l2 < -1.0e-8 || l2 > 1.0e-8) {
-            l2 = 0.0;
-        }
-        self.s1 = l1;
-        self.s2 = l2;
     }
     #[inline]
     pub fn tick(&mut self, input: f32) -> f32 {
@@ -149,8 +139,8 @@ pub struct DynamicsEngine {
     relative_ready: bool,
     filters: [FloatBiquad; 2],
     relative_filters: [FloatBiquad; 2],
-    scratch: [Vec<f32>; 2],
-    relative_scratch: [Vec<f32>; 2],
+    /// The most samples one call reads (0 before prepare).
+    capacity: usize,
 }
 
 impl Default for DynamicsEngine {
@@ -170,17 +160,32 @@ impl Default for DynamicsEngine {
             relative_ready: false,
             filters: [FloatBiquad::default(); 2],
             relative_filters: [FloatBiquad::default(); 2],
-            scratch: [Vec::new(), Vec::new()],
-            relative_scratch: [Vec::new(), Vec::new()],
+            capacity: 0,
         }
     }
 }
 
-fn level_of(mix: Mix, a: f32, b: f32) -> f32 {
+/// One sample through a detector bank: the mix, filtered (both channels for Energy), and its level.
+#[inline(always)]
+fn filtered_level(mix: Mix, bank: &mut [FloatBiquad; 2], l: f32, r: f32) -> f32 {
+    match mix {
+        Mix::Energy => {
+            let a = bank[0].tick(l);
+            let b = bank[1].tick(r);
+            (0.5 * (a * a + b * b)).sqrt()
+        }
+        Mix::Left => bank[0].tick(l).abs(),
+        Mix::Right => bank[0].tick(r).abs(),
+        Mix::Mid => bank[0].tick(0.5 * (l + r)).abs(),
+        Mix::Side => bank[0].tick(0.5 * (l - r)).abs(),
+    }
+}
+
+/// The end of a block for the filters `filtered_level` ran.
+fn snap_bank(mix: Mix, bank: &mut [FloatBiquad; 2]) {
+    bank[0].snap();
     if mix == Mix::Energy {
-        (0.5 * (a * a + b * b)).sqrt()
-    } else {
-        a.abs()
+        bank[1].snap();
     }
 }
 
@@ -219,42 +224,10 @@ fn soft_knee(region: f32, knee_db: f32) -> f32 {
     t * t * half
 }
 
-fn run_mix(bank: &mut [FloatBiquad; 2], mix: Mix, left: &[f32], right: &[f32], a: &mut [f32], b: &mut [f32]) {
-    let n = a.len();
-    match mix {
-        Mix::Mid | Mix::Side => {
-            for i in 0..n {
-                let mid = 0.5 * (left[i] + right[i]);
-                let side = 0.5 * (left[i] - right[i]);
-                a[i] = if mix == Mix::Mid { mid } else { side };
-            }
-            bank[0].process(a);
-        }
-        Mix::Left => {
-            a.copy_from_slice(&left[..n]);
-            bank[0].process(a);
-        }
-        Mix::Right => {
-            a.copy_from_slice(&right[..n]);
-            bank[0].process(a);
-        }
-        Mix::Energy => {
-            a.copy_from_slice(&left[..n]);
-            b.copy_from_slice(&right[..n]);
-            bank[0].process(a);
-            bank[1].process(b);
-        }
-    }
-}
-
 impl DynamicsEngine {
     pub fn prepare(&mut self, sample_rate: f64, max_block: usize) {
         self.sample_rate = sample_rate;
-        let cap = max_block.max(1);
-        for v in self.scratch.iter_mut().chain(self.relative_scratch.iter_mut()) {
-            v.clear();
-            v.resize(cap, 0.0);
-        }
+        self.capacity = max_block.max(1);
         let c = band_pass_f32(sample_rate, 1000.0, 0.7);
         for f in self.filters.iter_mut().chain(self.relative_filters.iter_mut()) {
             f.set_raw(&c);
@@ -312,7 +285,7 @@ impl DynamicsEngine {
             attack = 8.0;
             release = 140.0;
         }
-        let cap = self.scratch[0].len();
+        let cap = self.capacity;
         let left = match left {
             Some(l) if num_samples > 0 && self.sample_rate > 0.0 && cap > 0 => l,
             _ => {
@@ -327,32 +300,39 @@ impl DynamicsEngine {
         let n = num_samples.min(cap).min(left.len());
         let det_right = right.unwrap_or(left);
         let n = n.min(det_right.len());
-
-        let [sa, sb] = &mut self.scratch;
-        run_mix(&mut self.filters, detect_mix, left, det_right, &mut sa[..n], &mut sb[..n]);
-
         let rl = rel_left.unwrap_or(left);
         let rr = rel_right.unwrap_or(if rel_left.is_some() { rl } else { det_right });
-        let n = n.min(rl.len()).min(rr.len());
+        let m = n.min(rl.len()).min(rr.len());
         let use_band = s.relative_free;
-        if use_band {
-            let [ra, rb] = &mut self.relative_scratch;
-            run_mix(&mut self.relative_filters, rel_mix, rl, rr, &mut ra[..n], &mut rb[..n]);
-        }
 
         let ac = self.coeff_for_ms(attack);
         let rc = self.coeff_for_ms(release);
         let fac = self.coeff_for_ms(1.0);
         let refc = self.coeff_for_ms(80.0);
-        for i in 0..n {
-            let level = level_of(detect_mix, self.scratch[0][i], self.scratch[1][i]);
-            let follow = if level > self.envelope { ac } else { rc };
-            self.envelope = level + follow * (self.envelope - level);
-            let ff = if level > self.fast_envelope { fac } else { rc };
-            self.fast_envelope = level + ff * (self.fast_envelope - level);
-            let rlv = if use_band { level_of(rel_mix, self.relative_scratch[0][i], self.relative_scratch[1][i]) } else { broadband_level(rel_mix, rl[i], rr[i]) };
-            self.reference = rlv + refc * (self.reference - rlv);
+        // One pass over filters, envelopes and reference, so their recurrences overlap; each keeps
+        // its own arithmetic. The trigger bank alone runs on to its inputs' end (n >= m).
+        let mut bank = self.filters;
+        let mut rel_bank = self.relative_filters;
+        let (mut envelope, mut fast_envelope, mut reference) = (self.envelope, self.fast_envelope, self.reference);
+        for i in 0..m {
+            let level = filtered_level(detect_mix, &mut bank, left[i], det_right[i]);
+            let follow = if level > envelope { ac } else { rc };
+            envelope = level + follow * (envelope - level);
+            let ff = if level > fast_envelope { fac } else { rc };
+            fast_envelope = level + ff * (fast_envelope - level);
+            let rlv = if use_band { filtered_level(rel_mix, &mut rel_bank, rl[i], rr[i]) } else { broadband_level(rel_mix, rl[i], rr[i]) };
+            reference = rlv + refc * (reference - rlv);
         }
+        for i in m..n {
+            filtered_level(detect_mix, &mut bank, left[i], det_right[i]);
+        }
+        snap_bank(detect_mix, &mut bank);
+        if use_band {
+            snap_bank(rel_mix, &mut rel_bank);
+        }
+        self.filters = bank;
+        self.relative_filters = rel_bank;
+        (self.envelope, self.fast_envelope, self.reference) = (envelope, fast_envelope, reference);
         self.gain_level = self.envelope;
         if s.transient_percent > 0.05 {
             let blend = (s.transient_percent / 100.0).clamp(0.0, 1.0);
