@@ -86,8 +86,10 @@ pub struct EqBand {
     biquad_state: [[[f64; 2]; NUM_LANES]; MAX_STAGES],
     /// A chain call's samples in flight through this band (lanes a and b; in ultra, hi then lo).
     scratch: [[f64; 2]; 2 * MAX_CHUNK],
-    /// A chain call's coefficients per vector lane (see `Slot::paired`).
+    /// `coeffs` in both lanes of a vector, kept with them.
     lane_coeffs: [LaneCoeffs; MAX_STAGES],
+    /// A chain call's coefficients of a band paired with the other chain's (see `Slot::paired`).
+    pair_coeffs: [LaneCoeffs; MAX_STAGES],
     applied_type: FilterType,
     applied_frequency: f32,
     applied_gain: f32,
@@ -116,6 +118,7 @@ impl Default for EqBand {
             biquad_state: [[[0.0; 2]; NUM_LANES]; MAX_STAGES],
             scratch: [[0.0; 2]; 2 * MAX_CHUNK],
             lane_coeffs: [[[0.0; 2]; 5]; MAX_STAGES],
+            pair_coeffs: [[[0.0; 2]; 5]; MAX_STAGES],
             applied_type: FilterType::Bell,
             applied_frequency: -1.0,
             applied_gain: 0.0,
@@ -203,6 +206,7 @@ impl EqBand {
             let n = normalise(&designed.raw[i]);
             self.coeffs[i] = n;
             self.dd_coefficients[i] = n;
+            self.lane_coeffs[i] = n.map(|v| [v; 2]);
         }
         self.active_stage_count = to_write;
         self.applied_type = ty;
@@ -389,7 +393,7 @@ trait Kernel {
     /// One lane's stored state.
     type Z: Copy;
     #[allow(clippy::type_complexity)]
-    fn parts(band: &mut EqBand) -> (&mut [Self::X], &mut [[Self::Z; NUM_LANES]; MAX_STAGES], &[[f64; 5]; MAX_STAGES], &mut [LaneCoeffs; MAX_STAGES]);
+    fn parts(band: &mut EqBand) -> (&mut [Self::X], &mut [[Self::Z; NUM_LANES]; MAX_STAGES], &[[f64; 5]; MAX_STAGES]);
     fn input(a: f32, b: f32) -> Self::X;
     /// Lane `lane` of a sample, from one value.
     fn set(x: &mut Self::X, lane: usize, v: f32);
@@ -412,8 +416,8 @@ impl Kernel for Biquad {
     type X = [f64; 2];
     type V = [[f64; 2]; 2];
     type Z = [f64; 2];
-    fn parts(band: &mut EqBand) -> (&mut [[f64; 2]], &mut [[[f64; 2]; NUM_LANES]; MAX_STAGES], &[[f64; 5]; MAX_STAGES], &mut [LaneCoeffs; MAX_STAGES]) {
-        (&mut band.scratch, &mut band.biquad_state, &band.coeffs, &mut band.lane_coeffs)
+    fn parts(band: &mut EqBand) -> (&mut [[f64; 2]], &mut [[[f64; 2]; NUM_LANES]; MAX_STAGES], &[[f64; 5]; MAX_STAGES]) {
+        (&mut band.scratch, &mut band.biquad_state, &band.coeffs)
     }
     fn input(a: f32, b: f32) -> [f64; 2] {
         [a as f64, b as f64]
@@ -509,8 +513,8 @@ impl Kernel for DoubleDouble {
     type X = [Pair; 2];
     type V = [[Pair; 2]; 2];
     type Z = DdState;
-    fn parts(band: &mut EqBand) -> (&mut [[Pair; 2]], &mut [[DdState; NUM_LANES]; MAX_STAGES], &[[f64; 5]; MAX_STAGES], &mut [LaneCoeffs; MAX_STAGES]) {
-        (band.scratch.as_chunks_mut::<2>().0, &mut band.dd_state, &band.dd_coefficients, &mut band.lane_coeffs)
+    fn parts(band: &mut EqBand) -> (&mut [[Pair; 2]], &mut [[DdState; NUM_LANES]; MAX_STAGES], &[[f64; 5]; MAX_STAGES]) {
+        (band.scratch.as_chunks_mut::<2>().0, &mut band.dd_state, &band.dd_coefficients)
     }
     fn input(a: f32, b: f32) -> [Pair; 2] {
         [[a as f64, b as f64], [0.0, 0.0]]
@@ -736,11 +740,12 @@ fn one<K: Kernel, const L: usize>(mode: StereoMode, x: &[K::X], l: &mut [f32], r
 }
 
 /// A chain's band in a chain pass. The pointers stand for the band's scratch, states and lane
-/// coefficients, borrowed for the pass.
+/// coefficients (`pair`: room for a paired band's), borrowed for the pass.
 struct Member<'a, K: Kernel> {
     x: *mut K::X,
     z: *mut [K::Z; NUM_LANES],
-    c: *mut LaneCoeffs,
+    c: *const LaneCoeffs,
+    pair: *mut LaneCoeffs,
     /// Whose channels: the pass's first chain or its second.
     chain: usize,
     mode: StereoMode,
@@ -820,10 +825,11 @@ impl<K: Kernel> Slot<'_, K> {
             return;
         }
         let len = block.min(n - u * block);
+        let last = (u + 1) * block >= n;
         let mut push = |m: &Member<'_, K>, s: usize, zb: *mut K::Z| {
             if let Some(j) = jobs.get_mut(*count) {
                 // SAFETY: u < units, so the sub-block starts inside the chunk; s < stages.
-                *j = Job { x: unsafe { m.x.add(u * block) }, len, c: unsafe { m.c.add(s) }, za: m.z(s, m.lanes[0]), zb };
+                *j = Job { x: unsafe { m.x.add(u * block) }, len, last, c: unsafe { m.c.add(s) }, za: m.z(s, m.lanes[0]), zb };
                 *count += 1;
             }
         };
@@ -859,10 +865,12 @@ impl<K: Kernel> Slot<'_, K> {
 }
 
 /// One stage over `len` samples at `x`: lane a of state `za` and lane b of `zb` (one band's own
-/// lanes, or one lane of each chain's band).
+/// lanes, or one lane of each chain's band). `last`: the chunk's last samples, after which the
+/// states snap.
 struct Job<K: Kernel> {
     x: *mut K::X,
     len: usize,
+    last: bool,
     c: *const LaneCoeffs,
     za: *mut K::Z,
     zb: *mut K::Z,
@@ -876,7 +884,7 @@ impl<K: Kernel> Clone for Job<K> {
 impl<K: Kernel> Copy for Job<K> {}
 
 impl<K: Kernel> Job<K> {
-    const NONE: Self = Self { x: std::ptr::null_mut(), len: 0, c: std::ptr::null(), za: std::ptr::null_mut(), zb: std::ptr::null_mut() };
+    const NONE: Self = Self { x: std::ptr::null_mut(), len: 0, last: false, c: std::ptr::null(), za: std::ptr::null_mut(), zb: std::ptr::null_mut() };
 }
 
 /// A chain's part of one chain pass.
@@ -964,13 +972,11 @@ fn member<'a, K: Kernel>(band: &'a mut EqBand, link: &Link, mono: bool, chain: u
     let mode = if mono { StereoMode::Left } else { link.mode };
     let lanes = lanes_of(mode);
     let stages = if band.coefficients_ready { band.active_stage_count.min(MAX_STAGES) } else { 0 };
-    let (x, z, c, lc) = K::parts(band);
+    let (lc, pair) = (band.lane_coeffs.as_ptr(), band.pair_coeffs.as_mut_ptr());
+    let (x, z, c) = K::parts(band);
     let identity = stages > 0 && c[..stages].iter().all(|c| c.map(f64::to_bits) == IDENTITY);
     let clean = identity && z[..stages].iter().all(|z| lanes.iter().all(|&k| K::at_rest(&z[k])));
-    for (lc, c) in lc.iter_mut().zip(c).take(stages) {
-        *lc = c.map(|v| [v; 2]);
-    }
-    let member = Member { x: x.as_mut_ptr(), z: z.as_mut_ptr(), c: lc.as_mut_ptr(), chain, mode, ramp: link.ramp, lanes, stages, band: std::marker::PhantomData };
+    let member = Member { x: x.as_mut_ptr(), z: z.as_mut_ptr(), c: lc, pair, chain, mode, ramp: link.ramp, lanes, stages, band: std::marker::PhantomData };
     (member, clean)
 }
 
@@ -1014,16 +1020,15 @@ fn chain_pass<K: Kernel>(io: [Option<PassIo<'_>>; 2], at: (usize, usize)) {
         let Some(m0) = m[0].as_ref() else { break };
         let one_lane = |m: &Member<'_, K>| m.lanes[0] == m.lanes[1];
         let paired = m[1].as_ref().is_some_and(|m1| m0.stages > 0 && m1.stages == m0.stages && one_lane(m0) && one_lane(m1));
-        if let [Some(a), Some(b)] = &m
+        if let [Some(a), Some(b)] = &mut m
             && paired
         {
             for s in 0..a.stages {
-                // SAFETY: two bands' own coefficients, s < stages.
-                let (ca, cb) = unsafe { (&mut *a.c.add(s), &*b.c.add(s)) };
-                for (ca, cb) in ca.iter_mut().zip(cb) {
-                    ca[1] = cb[1];
-                }
+                // SAFETY: two bands' own coefficients and the first one's room, s < stages.
+                let (p, ca, cb) = unsafe { (&mut *a.pair.add(s), &*a.c.add(s), &*b.c.add(s)) };
+                *p = std::array::from_fn(|i| [ca[i][0], cb[i][1]]);
             }
+            a.c = a.pair;
         }
         *slot = Some(Slot { m, paired, pos: count, clean, skip: 0 });
         count += 1;
@@ -1056,11 +1061,20 @@ fn chain_pass<K: Kernel>(io: [Option<PassIo<'_>>; 2], at: (usize, usize)) {
             s.output(u, span(u), &mut chans, at);
         }
     }
-    for m in slots.iter().flatten().flat_map(|s| s.m.iter().flatten()) {
-        for s in 0..m.stages {
-            for k in m.lanes {
-                // SAFETY: s < stages, the band's own state.
-                K::finish(unsafe { &mut *m.z(s, k) });
+}
+
+/// Step k of run_jobs for the jobs that hold sample k - off (a separate function, so it always
+/// inlines and the states stay in registers).
+///
+/// Safety: as run_batch's.
+#[inline(always)]
+unsafe fn guarded<K: Kernel, const G: usize>(k: usize, (off, len, base): (&[usize; G], &[usize; G], &[*mut K::X; G]), cs: &[LaneCoeffs; G], v: &mut [K::V; G]) {
+    for g in 0..G {
+        if off[g] <= k && k < off[g] + len[g] {
+            // SAFETY: inside job g's samples.
+            unsafe {
+                let x = base[g].wrapping_add(k);
+                *x = K::step(*x, &cs[g], &mut v[g]);
             }
         }
     }
@@ -1117,20 +1131,11 @@ unsafe fn run_jobs<K: Kernel, const G: usize>(jobs: &[Job<K>]) {
     }
     // Sample k of job g is at base[g] + k, for off[g] <= k < off[g] + len.
     let base: [*mut K::X; G] = std::array::from_fn(|g| jobs[g].x.wrapping_sub(off[g]));
-    let (lo, hi, end) = (0..G).fold((0, usize::MAX, 0), |(lo, hi, end), g| (lo.max(off[g]), hi.min(off[g] + jobs[g].len), end.max(off[g] + jobs[g].len)));
-    let guarded = |k: usize, v: &mut [K::V; G]| {
-        for g in 0..G {
-            if off[g] <= k && k < off[g] + jobs[g].len {
-                // SAFETY: inside job g's samples.
-                unsafe {
-                    let x = base[g].wrapping_add(k);
-                    *x = K::step(*x, &cs[g], &mut v[g]);
-                }
-            }
-        }
-    };
+    let len = jobs.map(|j| j.len);
+    let (lo, hi, end) = (0..G).fold((0, usize::MAX, 0), |(lo, hi, end), g| (lo.max(off[g]), hi.min(off[g] + len[g]), end.max(off[g] + len[g])));
     for k in 0..lo.min(end) {
-        guarded(k, &mut v);
+        // SAFETY: as the caller's.
+        unsafe { guarded::<K, G>(k, (&off, &len, &base), &cs, &mut v) };
     }
     for k in lo..hi.max(lo) {
         for ((x, c), v) in base.iter().zip(&cs).zip(&mut v) {
@@ -1142,10 +1147,15 @@ unsafe fn run_jobs<K: Kernel, const G: usize>(jobs: &[Job<K>]) {
         }
     }
     for k in hi.max(lo)..end {
-        guarded(k, &mut v);
+        // SAFETY: as the caller's.
+        unsafe { guarded::<K, G>(k, (&off, &len, &base), &cs, &mut v) };
     }
     for (j, v) in jobs.iter().zip(v) {
-        let [a, b] = K::store(v);
+        let [mut a, mut b] = K::store(v);
+        if j.last {
+            K::finish(&mut a);
+            K::finish(&mut b);
+        }
         // SAFETY: as above; with one state, lane a is written last.
         unsafe {
             *j.zb = b;
