@@ -101,6 +101,8 @@ pub struct ResonanceEngine {
     hop_scale: Vec<f32>,
     scratch: Vec<f32>,
     prefix: Vec<f64>,
+    /// The running sum of capped levels, apart from `prefix` so each fills while the other is read.
+    capped_prefix: Vec<f64>,
     envelope_low: Vec<usize>,
     envelope_high: Vec<usize>,
     bin_band: Vec<i32>,
@@ -137,6 +139,7 @@ impl Default for ResonanceEngine {
             hop_scale: Vec::new(),
             scratch: Vec::new(),
             prefix: Vec::new(),
+            capped_prefix: Vec::new(),
             envelope_low: Vec::new(),
             envelope_high: Vec::new(),
             bin_band: Vec::new(),
@@ -215,6 +218,7 @@ impl ResonanceEngine {
             *v = vec![0.0; bins];
         }
         self.prefix = vec![0.0; bins + 1];
+        self.capped_prefix = vec![0.0; bins + 1];
         self.scratch = vec![0.0; bins];
         self.envelope_low = vec![0; bins];
         self.envelope_high = vec![0; bins];
@@ -335,8 +339,9 @@ impl ResonanceEngine {
         // every index; prefix[k + 1] = prefix[k] + x becomes a running sum from prefix[0] = 0.0.
         let (primed, scale, coef, rate) = (self.detector_primed, self.magnitude_scale, self.detector_coef, self.sample_rate);
         let (lows, highs, focus) = (&self.envelope_low[..bins], &self.envelope_high[..bins], &self.focus_weight[..bins]);
-        let (prefix, scratch) = (&mut self.prefix[..bins + 1], &mut self.scratch[..bins]);
+        let (prefix, capped, scratch) = (&mut self.prefix[..bins + 1], &mut self.capped_prefix[..bins + 1], &mut self.scratch[..bins]);
         prefix[0] = 0.0;
+        capped[0] = 0.0;
         for ch in 0..channels {
             let spectrum = &self.spectrum[if keyed { 2 + ch } else { ch }][..bins];
             let detector = &mut self.detector[ch][..bins];
@@ -351,20 +356,25 @@ impl ResonanceEngine {
                 sum += *level as f64;
                 *next = sum;
             }
-            for k in 1..bins {
-                let (lo, hi) = (lows[k], highs[k]);
-                scratch[k] = ((prefix[hi + 1] - prefix[lo]) / (hi - lo + 1) as f64) as f32;
-            }
-            scratch[0] = scratch[1];
+            // Each bin's envelope, a mean of `prefix`, goes straight into the running sum of capped
+            // levels in `capped`: one loop, so the sum's chain of additions waits on nothing else.
+            // Bin 0 takes bin 1's envelope.
+            let mean = |k: usize| ((prefix[highs[k] + 1] - prefix[lows[k]]) / (highs[k] - lows[k] + 1) as f64) as f32;
+            let first = mean(1);
             let mut sum = 0.0f64;
-            for ((level, envelope), next) in level_db.iter().zip(scratch.iter()).zip(&mut prefix[1..]) {
-                sum += level.min(*envelope + 2.0) as f64;
+            for (k, (level, next)) in level_db.iter().zip(&mut capped[1..]).enumerate() {
+                let envelope = if k == 0 { first } else { mean(k) };
+                sum += level.min(envelope + 2.0) as f64;
                 *next = sum;
             }
+            // The same the other way round: each cut, from means of `capped`, goes straight into
+            // the running sum of cuts in `prefix`, which starts by adding wanted[0] = 0 to 0.
             wanted[0] = 0.0;
+            let mut sum = 0.0f64;
+            prefix[1] = sum;
             for k in 1..bins {
                 let (lo, hi) = (lows[k], highs[k]);
-                let surroundings = ((prefix[hi + 1] - prefix[lo]) / (hi - lo + 1) as f64) as f32;
+                let surroundings = ((capped[hi + 1] - capped[lo]) / (hi - lo + 1) as f64) as f32;
                 let level = level_db[k];
                 let excess = level - surroundings - knee;
                 let mut cut = 0.0f32;
@@ -377,11 +387,8 @@ impl ResonanceEngine {
                     cut = 40f32.min(cut * region * audible * focus[k]);
                 }
                 wanted[k] = cut;
-            }
-            let mut sum = 0.0f64;
-            for (w, next) in wanted.iter().zip(&mut prefix[1..]) {
-                sum += *w as f64;
-                *next = sum;
+                sum += cut as f64;
+                prefix[k + 1] = sum;
             }
             for k in 1..bins {
                 let reach = ((k as f64 * spread).round() as i64).max(1) as usize;
