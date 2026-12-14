@@ -137,8 +137,8 @@ pub fn circle_r(cx: f32, cy: f32, r: f32) -> R {
 }
 
 pub fn polyline(s: &mut Scene, pts: &[Point], colour: C, width: f32) {
-    if pts.len() >= 2 {
-        s.stroke_poly(pts.to_vec(), colour, width, false);
+    for pair in pts.windows(2) {
+        line(s, pair[0].x, pair[0].y, pair[1].x, pair[1].y, colour, width);
     }
 }
 
@@ -148,11 +148,25 @@ pub fn fill_under(s: &mut Scene, pts: &[Point], base_y: f32, top: C, bottom: C) 
     if pts.len() < 2 {
         return;
     }
-    let mut poly = Vec::with_capacity(pts.len() + 2);
-    poly.extend_from_slice(pts);
-    poly.push(Point::new(pts[pts.len() - 1].x, base_y));
-    poly.push(Point::new(pts[0].x, base_y));
-    s.fill_poly(poly, top, bottom);
+    let lo = pts.iter().fold(base_y, |v, p| v.min(p.y));
+    let hi = pts.iter().fold(base_y, |v, p| v.max(p.y));
+    let at = |y: f32| {
+        lerp(
+            top,
+            bottom,
+            ((y - lo) / (hi - lo).max(1.0e-3)).clamp(0.0, 1.0),
+        )
+    };
+    for pair in pts.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let local_lo = a.y.min(b.y).min(base_y);
+        let local_hi = a.y.max(b.y).max(base_y);
+        s.fill_poly(
+            vec![a, b, Point::new(b.x, base_y), Point::new(a.x, base_y)],
+            at(local_lo),
+            at(local_hi),
+        );
+    }
 }
 
 /// A key on the top bar or the graph: a flat plate, edged in the theme's border colour.
@@ -165,4 +179,48 @@ pub fn key(s: &mut Scene, r: R, label: &str, on: bool, back: C, back_on: C, ink:
 /// A card (SectionPanel style): a flat plate in the theme's card colour.
 pub fn panel(s: &mut Scene, p: &Palette, r: R) {
     plate(s, r, 6.0, p.surface_alt, p.border_subtle, 1.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openplugin::dri::goodlookindri::scene::Cmd;
+
+    #[test]
+    fn plot_helpers_bound_each_segment_and_keep_the_full_gradient() {
+        let pts = [
+            Point::new(0.0, 10.0),
+            Point::new(10.0, 30.0),
+            Point::new(20.0, 20.0),
+        ];
+        let mut s = Scene::new();
+        polyline(&mut s, &pts, C(0xffffffff), 1.0);
+        assert_eq!(
+            s.cmds
+                .iter()
+                .filter(|c| matches!(c, Cmd::Line { .. }))
+                .count(),
+            2
+        );
+
+        let mut s = Scene::new();
+        let (top, bottom) = (C(0xff00_0000), C(0xffff_ffff));
+        fill_under(&mut s, &pts, 40.0, top, bottom);
+        let fills: Vec<_> = s
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                Cmd::FillPoly {
+                    pts, top, bottom, ..
+                } => Some((pts, top, bottom)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills.len(), 2);
+        assert!(fills.iter().all(|(p, ..)| p.len() == 4));
+        assert_eq!(*fills[0].1, lerp(top, bottom, 0.0));
+        assert_eq!(*fills[0].2, lerp(top, bottom, 1.0));
+        assert_eq!(*fills[1].1, lerp(top, bottom, 1.0 / 3.0));
+        assert_eq!(*fills[1].2, lerp(top, bottom, 1.0));
+    }
 }
