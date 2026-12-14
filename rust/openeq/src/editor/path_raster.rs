@@ -9,9 +9,13 @@
 //! A frame that repeats the same points, colours, width and scale reuses the images. The cache
 //! commits only when this frame baked something, so a damage skip that sets the scale and clears
 //! it does not drop them.
+//!
+//! A rounded clip is coverage 1 on the box inset by its radius. Runs baked while that box is set
+//! are split on it, and [`lift_solid_clips`] draws the inside with no clip. The fringe stays under
+//! the real clip, so the rounded corners do not change.
 
 use openplugin::dri::goodlookindri::color::Color;
-use openplugin::dri::goodlookindri::scene::{Image, Point, Rect, Scene};
+use openplugin::dri::goodlookindri::scene::{Cmd, Image, Point, Rect, Scene};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
@@ -20,8 +24,22 @@ const MAX_PIXELS: usize = 8_000_000;
 /// Empty device pixels absorbed between ink runs so rows merge into fewer images.
 const GAP: usize = 24;
 
+#[derive(Clone, Copy)]
+struct Inset {
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    sig: u64,
+}
+
+impl Inset {
+    const NONE: Self = Self { x0: 0, y0: 0, x1: 0, y1: 0, sig: 0 };
+}
+
 thread_local! {
     static SCALE: Cell<f32> = const { Cell::new(0.0) };
+    static INSET: Cell<Inset> = const { Cell::new(Inset::NONE) };
     static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::new());
     static CACHE: RefCell<Cache> = RefCell::new(Cache::new());
 }
@@ -98,6 +116,7 @@ impl Cache {
 pub fn set_scale(scale: f32) {
     SCALE.with(|c| c.set(scale));
     if scale == 0.0 {
+        INSET.with(|c| c.set(Inset::NONE));
         CACHE.with(|c| {
             let mut c = c.borrow_mut();
             // An empty cur means this frame baked nothing (a damage skip, or a rejected path).
@@ -114,6 +133,163 @@ pub fn set_scale(scale: f32) {
 
 fn scale() -> f32 {
     SCALE.with(|c| c.get())
+}
+
+/// Device box of a rounded clip where coverage is exactly 1, shrunk by one pixel.
+/// `sig` is mixed into the bake key so a different clip does not reuse the split.
+pub fn set_solid_clip(rect: Rect, radius: f32) {
+    let scale = scale();
+    let inset = if scale > 0.0 { inset_for(rect, radius, scale) } else { Inset::NONE };
+    INSET.with(|c| c.set(inset));
+}
+
+pub fn clear_solid_clip() {
+    INSET.with(|c| c.set(Inset::NONE));
+}
+
+fn inset_for(rect: Rect, radius: f32, scale: f32) -> Inset {
+    if !rect.x.is_finite() || !rect.y.is_finite() || !rect.w.is_finite() || !rect.h.is_finite() || !radius.is_finite() {
+        return Inset::NONE;
+    }
+    let hx = rect.w * 0.5 * scale;
+    let hy = rect.h * 0.5 * scale;
+    let r = (radius * scale).min(hx).min(hy).max(0.0);
+    // shortcut: one pixel inside the coverage-1 box, tighten when that ring shows up in a profile.
+    let slack = 1.0;
+    let lim_x = hx - r - slack;
+    let lim_y = hy - r - slack;
+    if r < 0.5 || lim_x <= 0.0 || lim_y <= 0.0 {
+        return Inset::NONE;
+    }
+    let cx = (rect.x + rect.w * 0.5) * scale;
+    let cy = (rect.y + rect.h * 0.5) * scale;
+    let x0 = (cx - lim_x - 0.5).ceil() as i64;
+    let x1 = (cx + lim_x - 0.5).floor() as i64 + 1;
+    let y0 = (cy - lim_y - 0.5).ceil() as i64;
+    let y1 = (cy + lim_y - 0.5).floor() as i64 + 1;
+    if x1 <= x0 || y1 <= y0 {
+        return Inset::NONE;
+    }
+    let mut sig = 0x9e3779b97f4a7c15u64;
+    for v in [x0, y0, x1, y1] {
+        sig ^= v as u64;
+        sig = sig.wrapping_mul(0x100000001b3);
+    }
+    Inset { x0, y0, x1, y1, sig: if sig == 0 { 1 } else { sig } }
+}
+
+/// Draw 1:1 images that sit fully inside a rounded clip's coverage-1 interior with that clip off.
+/// Nested clips stay in order: only a clip with no clip inside it is rewritten, and a lifted
+/// image remains under any clip that contains that one.
+pub fn lift_solid_clips(scene: &mut Scene, scale: f32) {
+    if !(scale.is_finite() && scale > 0.0) {
+        return;
+    }
+    let mut cmds = std::mem::take(&mut scene.cmds);
+    let mut out = Vec::with_capacity(cmds.len());
+    let mut i = 0;
+    while i < cmds.len() {
+        if let Cmd::ClipRound { rect, radius } = cmds[i]
+            && radius * scale >= 0.5
+            && let Some(end) = matching_pop(&cmds, i)
+            && !cmds[i + 1..end].iter().any(|c| matches!(c, Cmd::ClipRound { .. }))
+        {
+            rewrite_clip(&mut out, &mut cmds, i + 1, end, rect, radius, scale);
+            i = end + 1;
+            continue;
+        }
+        out.push(std::mem::replace(&mut cmds[i], Cmd::PopClip));
+        i += 1;
+    }
+    scene.cmds = out;
+}
+
+fn matching_pop(cmds: &[Cmd], start: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, cmd) in cmds.iter().enumerate().skip(start) {
+        match cmd {
+            Cmd::ClipRound { .. } => depth += 1,
+            Cmd::PopClip => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn rewrite_clip(out: &mut Vec<Cmd>, cmds: &mut [Cmd], start: usize, end: usize, rect: Rect, radius: f32, scale: f32) {
+    let clip = DevClip::new(rect, radius, scale);
+    let mut held = Vec::new();
+    for cmd in &mut cmds[start..end] {
+        let cmd = std::mem::replace(cmd, Cmd::PopClip);
+        if let Cmd::Image { ref img, dest, .. } = cmd
+            && clip.holds(img, dest, scale)
+        {
+            flush_held(out, &mut held, rect, radius);
+            out.push(cmd);
+            continue;
+        }
+        held.push(cmd);
+    }
+    flush_held(out, &mut held, rect, radius);
+}
+
+fn flush_held(out: &mut Vec<Cmd>, held: &mut Vec<Cmd>, rect: Rect, radius: f32) {
+    if held.is_empty() {
+        return;
+    }
+    out.push(Cmd::ClipRound { rect, radius });
+    out.append(held);
+    out.push(Cmd::PopClip);
+}
+
+struct DevClip {
+    cx: f32,
+    cy: f32,
+    hx: f32,
+    hy: f32,
+    r: f32,
+}
+
+impl DevClip {
+    fn new(rect: Rect, radius: f32, scale: f32) -> Self {
+        Self {
+            cx: (rect.x + rect.w * 0.5) * scale,
+            cy: (rect.y + rect.h * 0.5) * scale,
+            hx: rect.w * 0.5 * scale,
+            hy: rect.h * 0.5 * scale,
+            r: radius * scale,
+        }
+    }
+
+    /// True when every device pixel of a 1:1 blit is inside the coverage-1 box.
+    fn holds(&self, img: &Image, dest: Rect, scale: f32) -> bool {
+        let (x, y, w, h) = (dest.x * scale, dest.y * scale, dest.w * scale, dest.h * scale);
+        let whole = |v: f32| (v - v.round()).abs() < 1e-3;
+        if img.w == 0
+            || img.h == 0
+            || !(whole(x) && whole(y) && (w - img.w as f32).abs() < 1e-3 && (h - img.h as f32).abs() < 1e-3)
+        {
+            return false;
+        }
+        let (x0, y0) = (x.round() as i64, y.round() as i64);
+        let (x1, y1) = (x0 + img.w as i64 - 1, y0 + img.h as i64 - 1);
+        self.pixel(x0, y0) && self.pixel(x1, y0) && self.pixel(x0, y1) && self.pixel(x1, y1)
+    }
+
+    fn pixel(&self, x: i64, y: i64) -> bool {
+        let r = self.r.min(self.hx).min(self.hy).max(0.0);
+        if r < 0.5 {
+            return false;
+        }
+        let qx = ((x as f32 + 0.5) - self.cx).abs() - (self.hx - r);
+        let qy = ((y as f32 + 0.5) - self.cy).abs() - (self.hy - r);
+        qx <= 0.0 && qy <= 0.0
+    }
 }
 
 fn fill_row(mark: &mut [u32], stamp: u32, xs: &[f32], y: i64, y0: i64, x0: i64, x1: i64, w: i64) {
@@ -446,13 +622,13 @@ pub fn fill(scene: &mut Scene, pts: &[Point], top: Color, bottom: Color) -> bool
                     last_nz = x + 1;
                 } else if let Some(st) = run_start {
                     if x + 1 - last_nz > GAP {
-                        add_run(&mut parts, &active, &mut next_active, x0 + st as i64, y, &s.row[st..last_nz]);
+                        add_run_split(&mut parts, &active, &mut next_active, x0 + st as i64, y, &s.row[st..last_nz]);
                         run_start = None;
                     }
                 }
             }
             if let Some(st) = run_start {
-                add_run(&mut parts, &active, &mut next_active, x0 + st as i64, y, &s.row[st..last_nz]);
+                add_run_split(&mut parts, &active, &mut next_active, x0 + st as i64, y, &s.row[st..last_nz]);
             }
             std::mem::swap(&mut active, &mut next_active);
         }
@@ -484,6 +660,28 @@ fn consider(s: &mut Scratch, i: usize, d: f32) {
         s.dist[i] = d;
     } else if d < s.dist[i] {
         s.dist[i] = d;
+    }
+}
+
+/// Cut a run where it crosses the solid clip box, then stack each piece on the active rectangle of that x and width.
+fn add_run_split(parts: &mut Vec<Part>, active: &[(i64, i64, usize)], next: &mut Vec<(i64, i64, usize)>, x: i64, y: i64, row: &[u32]) {
+    if row.is_empty() {
+        return;
+    }
+    let inset = INSET.with(|c| c.get());
+    if inset.x1 <= inset.x0 || y < inset.y0 || y >= inset.y1 {
+        add_run(parts, active, next, x, y, row);
+        return;
+    }
+    let end = x + row.len() as i64;
+    let spans = [(x, end.min(inset.x0)), (x.max(inset.x0), end.min(inset.x1)), (x.max(inset.x1), end)];
+    for (lo, hi) in spans {
+        if lo >= hi {
+            continue;
+        }
+        let a = (lo - x) as usize;
+        let b = (hi - x) as usize;
+        add_run(parts, active, next, lo, y, &row[a..b]);
     }
 }
 
@@ -542,7 +740,7 @@ fn parts_from_stroke_scan(s: &mut Scratch, hw: f32, color: Color, x0: i64, y0: i
                     }
                     _ => {
                         if !run.is_empty() {
-                            add_run(&mut parts, &active, &mut next_active, run_x, y, &run);
+                            add_run_split(&mut parts, &active, &mut next_active, run_x, y, &run);
                             run.clear();
                         }
                         run_x = x0 + x as i64;
@@ -555,14 +753,14 @@ fn parts_from_stroke_scan(s: &mut Scratch, hw: f32, color: Color, x0: i64, y0: i
                 last_nz = Some(x);
             } else if let Some(prev) = last_nz {
                 if x - prev > 9 && !run.is_empty() {
-                    add_run(&mut parts, &active, &mut next_active, run_x, y, &run);
+                    add_run_split(&mut parts, &active, &mut next_active, run_x, y, &run);
                     run.clear();
                     last_nz = None;
                 }
             }
         }
         if !run.is_empty() {
-            add_run(&mut parts, &active, &mut next_active, run_x, y, &run);
+            add_run_split(&mut parts, &active, &mut next_active, run_x, y, &run);
             run.clear();
         }
         std::mem::swap(&mut active, &mut next_active);
@@ -598,6 +796,7 @@ fn full_key_of(geom: Key, a: u32, b: u32, width: u32) -> Key {
         mix(a as u64);
         mix(b as u64);
         mix(width as u64);
+        mix(INSET.with(|c| c.get().sig));
         h
     };
     Key { a: feed(geom.a, 0xcbf29ce484222325), b: feed(geom.b, 0x84222325cbf29ce4) }
@@ -807,6 +1006,118 @@ mod tests {
                 },
             );
             assert_opaque(scale);
+        }
+    }
+
+    fn raster(scale: f32, scene: &Scene) -> Vec<u32> {
+        let (w, h) = ((160.0 * scale).round() as usize, (100.0 * scale).round() as usize);
+        let mut fb = Framebuffer::new(w, h);
+        fb.clear(Color(0xff000000));
+        fb.replay(scene, scale);
+        fb.pixels
+    }
+
+    fn unclipped_pixels(cmds: &[Cmd]) -> u64 {
+        let mut depth = 0i32;
+        let mut n = 0u64;
+        for c in cmds {
+            match c {
+                Cmd::ClipRound { .. } => depth += 1,
+                Cmd::PopClip => depth -= 1,
+                Cmd::Image { img, .. } if depth == 0 => n += img.w as u64 * img.h as u64,
+                _ => {}
+            }
+        }
+        n
+    }
+
+    /// Bake with the clip still on the command, then the same bake split on the coverage-1 box and lifted.
+    fn clipped_scene(scale: f32, shift: f32, solid: bool) -> Scene {
+        set_scale(0.0);
+        clear_solid_clip();
+        set_scale(scale);
+        let clip = Rect::new(24.0, 22.0, 110.0, 48.0);
+        if solid {
+            set_solid_clip(clip, 8.0);
+        }
+        let mut scene = Scene::new();
+        scene.fill_rect(Rect::new(0.0, 0.0, 160.0, 100.0), Color(0xff204060), Color(0xff204060), true);
+        scene.clip_round(clip, 8.0);
+        let pts: Vec<_> = wave(80, 40.0, 16.0).into_iter().map(|p| Point::new(p.x + shift, p.y + shift * 0.5)).collect();
+        super::super::gfx::fill_under(&mut scene, &pts, 96.0, Color(0x6635c6f0), Color(0x1035c6f0));
+        super::super::gfx::polyline(&mut scene, &pts, Color(0x55ff8040), 10.0);
+        super::super::gfx::polyline(&mut scene, &pts, Color(0xe0ff8040), 2.0);
+        let corner = [
+            Point::new(clip.x - 4.0 + shift, clip.y + 3.0),
+            Point::new(clip.x + 14.0 + shift, clip.y + 1.0),
+            Point::new(clip.x + 8.0 + shift, clip.y + 18.0),
+        ];
+        super::super::gfx::polyline(&mut scene, &corner, Color(0xffffcc00), 2.0);
+        let (ox, oy) = ((79.0 * scale).round() as i64, (46.0 * scale).round() as i64);
+        let inside = std::sync::Arc::new(Image::new(2, 2, vec![0x80ff00ff; 4]));
+        scene.image(&inside, Rect::new(ox as f32 / scale, oy as f32 / scale, 2.0 / scale, 2.0 / scale), 0.5);
+        let (cx, cy) = ((clip.x * scale).floor() as i64 - 2, (clip.y * scale).floor() as i64 - 2);
+        let fringe = std::sync::Arc::new(Image::new(12, 12, vec![0xc0ff00aa; 144]));
+        scene.image(&fringe, Rect::new(cx as f32 / scale, cy as f32 / scale, 12.0 / scale, 12.0 / scale), 0.7);
+        scene.pop_clip();
+        clear_solid_clip();
+        set_scale(0.0);
+        scene
+    }
+
+    #[test]
+    fn rounded_clip_lift_matches_the_unmodified_bake() {
+        for scale in [1.0f32, 2.0, 0.25] {
+            for shift in [0.0f32, 7.0] {
+                let slow = clipped_scene(scale, shift, false);
+                let fast = clipped_scene(scale, shift, true);
+                let unmodified = raster(scale, &slow);
+                assert_eq!(unmodified, raster(scale, &fast), "scale {scale} shift {shift}: the split bake changed pixels");
+                let mut lifted = fast.clone();
+                lift_solid_clips(&mut lifted, scale);
+                assert_eq!(unmodified, raster(scale, &lifted), "scale {scale} shift {shift}: lifting the inner box changed pixels");
+                assert!(unclipped_pixels(&lifted.cmds) > 32, "scale {scale} shift {shift}: the inner box stayed clipped");
+                let hits = cache_hits();
+                let again = clipped_scene(scale, shift, true);
+                assert!(cache_hits() > hits, "scale {scale} shift {shift}: the moved frame was rebaked");
+                let mut lifted_again = again.clone();
+                lift_solid_clips(&mut lifted_again, scale);
+                assert_eq!(unmodified, raster(scale, &lifted_again), "scale {scale} shift {shift}: a cache hit changed pixels");
+            }
+        }
+    }
+
+    #[test]
+    fn nested_and_sharp_clips_keep_their_fringe() {
+        for scale in [1.0f32, 2.0, 0.25] {
+            let mut nested = Scene::new();
+            nested.fill_rect(Rect::new(0.0, 0.0, 160.0, 100.0), Color(0xff204060), Color(0xff204060), true);
+            let outer = Rect::new(10.0, 10.0, 80.0, 60.0);
+            let inner = Rect::new(18.0, 16.0, 40.0, 30.0);
+            nested.clip_round(outer, 6.0);
+            nested.clip_round(inner, 5.0);
+            let (ox, oy) = ((inner.x * scale).round() as i64 - 4, (inner.y * scale).round() as i64 - 4);
+            let (w, h) = (((inner.w * scale).round() as i64 + 8).max(1) as u32, ((inner.h * scale).round() as i64 + 8).max(1) as u32);
+            let img = std::sync::Arc::new(Image::new(w, h, vec![0xa0ff2266; (w * h) as usize]));
+            nested.image(&img, Rect::new(ox as f32 / scale, oy as f32 / scale, w as f32 / scale, h as f32 / scale), 0.8);
+            nested.pop_clip();
+            nested.pop_clip();
+            let mut lifted = nested.clone();
+            lift_solid_clips(&mut lifted, scale);
+            assert_eq!(raster(scale, &nested), raster(scale, &lifted), "scale {scale}: a nested round clip changed");
+
+            let mut sharp = Scene::new();
+            sharp.fill_rect(Rect::new(0.0, 0.0, 160.0, 100.0), Color(0xff204060), Color(0xff204060), true);
+            let rect = Rect::new(20.0, 20.0, 50.0, 40.0);
+            sharp.clip_round(rect, 0.0);
+            let (sx, sy) = ((rect.x * scale).floor() as i64 - 3, (rect.y * scale).floor() as i64 - 3);
+            let edge = std::sync::Arc::new(Image::new(16, 16, vec![0xe000a0ff; 256]));
+            sharp.image(&edge, Rect::new(sx as f32 / scale, sy as f32 / scale, 16.0 / scale, 16.0 / scale), 1.0);
+            sharp.pop_clip();
+            let mut lifted_sharp = sharp.clone();
+            lift_solid_clips(&mut lifted_sharp, scale);
+            assert_eq!(raster(scale, &sharp), raster(scale, &lifted_sharp), "scale {scale}: a square clip changed");
+            assert_eq!(unclipped_pixels(&lifted_sharp.cmds), 0, "scale {scale}: a square clip lost its edge");
         }
     }
 

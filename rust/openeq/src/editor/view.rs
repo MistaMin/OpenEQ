@@ -266,6 +266,7 @@ impl OpenEqEditor {
             let plot = l.plot;
             if let Some(sh) = self.ctl.clone() {
                 s.clip_round(gfx::rect(plot), 4.0);
+                super::path_raster::set_solid_clip(gfx::rect(plot), 4.0);
                 let source = sh.spectrum_source.load(Ordering::Relaxed);
                 self.analyzer.paint(s, plot, &sh, source, sh.base_sample_rate.load(), sh.display_tilt.load(), crate::settings::spectrum_centre_hz());
                 self.graph.rect = plot;
@@ -275,6 +276,7 @@ impl OpenEqEditor {
                 graph.paint(s, &super::actions::ReadCtx { ed: self }, &snap);
                 self.graph = graph;
                 s.pop_clip();
+                super::path_raster::clear_solid_clip();
             }
             let notice = self.restriction_notice();
             if !notice.is_empty() {

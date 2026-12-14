@@ -777,6 +777,7 @@ impl Editor for OpenEqEditor {
                 self.mark_plot();
             }
             self.painted_key = Some(key);
+            path_raster::lift_solid_clips(&mut dynamic_scene, scale);
             self.canvas.frame_damaged(
                 scale,
                 self.static_gen,
