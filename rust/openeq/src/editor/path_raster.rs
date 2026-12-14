@@ -14,10 +14,11 @@ use openplugin::dri::goodlookindri::color::Color;
 use openplugin::dri::goodlookindri::scene::{Image, Point, Rect, Scene};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
-use std::time::Instant;
 
 const MIN_POINTS: usize = 48;
 const MAX_PIXELS: usize = 8_000_000;
+/// Empty device pixels absorbed between ink runs so rows merge into fewer images.
+const GAP: usize = 24;
 
 thread_local! {
     static SCALE: Cell<f32> = const { Cell::new(0.0) };
@@ -30,10 +31,22 @@ struct Scratch {
     seen: Vec<u32>,
     inside: Vec<u32>,
     stamp: u32,
-    touched: Vec<u32>,
     row: Vec<u32>,
     /// Crossings for one scanline, indexed by device row minus `y0`.
     buckets: Vec<Vec<f32>>,
+    /// Last stroke's distance field, reused by a narrower stroke over the same path.
+    last_stroke: Option<LastStroke>,
+}
+
+#[derive(Clone, Copy)]
+struct LastStroke {
+    geom: Key,
+    hw: f32,
+    x0: i64,
+    y0: i64,
+    w: i64,
+    h: i64,
+    stamp: u32,
 }
 
 impl Scratch {
@@ -43,9 +56,9 @@ impl Scratch {
             seen: Vec::new(),
             inside: Vec::new(),
             stamp: 0,
-            touched: Vec::new(),
             row: Vec::new(),
             buckets: Vec::new(),
+            last_stroke: None,
         }
     }
 }
@@ -67,8 +80,6 @@ struct Key {
 struct Baked {
     key: Key,
     parts: Vec<(Arc<Image>, Rect)>,
-    pixels: u64,
-    bbox: u64,
 }
 
 struct Cache {
@@ -76,32 +87,11 @@ struct Cache {
     cur: Vec<Baked>,
     started: bool,
     hits: u64,
-    misses: u64,
-    images: u64,
-    pixels: u64,
-    bbox: u64,
-    stroke_ns: u128,
-    fill_ns: u128,
-    alloc_ns: u128,
-    max_images: u64,
 }
 
 impl Cache {
     fn new() -> Self {
-        Self {
-            prev: Vec::new(),
-            cur: Vec::new(),
-            started: false,
-            hits: 0,
-            misses: 0,
-            images: 0,
-            pixels: 0,
-            bbox: 0,
-            stroke_ns: 0,
-            fill_ns: 0,
-            alloc_ns: 0,
-            max_images: 0,
-        }
+        Self { prev: Vec::new(), cur: Vec::new(), started: false, hits: 0 }
     }
 }
 
@@ -126,6 +116,27 @@ fn scale() -> f32 {
     SCALE.with(|c| c.get())
 }
 
+fn fill_row(mark: &mut [u32], stamp: u32, xs: &[f32], y: i64, y0: i64, x0: i64, x1: i64, w: i64) {
+    let row = ((y - y0) * w) as usize;
+    let n = xs.len();
+    // Spans where the number of crossings strictly to the right of the pixel centre is odd.
+    for i in 0..=n {
+        let hits = n - i;
+        if hits.is_multiple_of(2) {
+            continue;
+        }
+        let left = if i == 0 { f32::NEG_INFINITY } else { xs[i - 1] };
+        let right = if i == n { f32::INFINITY } else { xs[i] };
+        let mut xa = if left.is_finite() { (left - 0.5).ceil() as i64 } else { x0 };
+        let mut xb = if right.is_finite() { (right - 0.5).ceil() as i64 } else { x1 };
+        xa = xa.max(x0);
+        xb = xb.min(x1);
+        for x in xa..xb {
+            mark[row + (x - x0) as usize] = stamp;
+        }
+    }
+}
+
 #[cfg(test)]
 fn cache_hits() -> u64 {
     CACHE.with(|c| c.borrow().hits)
@@ -142,48 +153,149 @@ fn begin_frame() {
 }
 
 fn replay_hit(scene: &mut Scene, key: Key) -> bool {
-    let found = CACHE.with(|c| {
-        c.borrow().prev.iter().find(|b| b.key == key).map(|b| (b.parts.clone(), b.pixels, b.bbox))
-    });
-    let Some((parts, pixels, bbox)) = found else { return false };
+    let found = CACHE.with(|c| c.borrow().prev.iter().find(|b| b.key == key).map(|b| b.parts.clone()));
+    let Some(parts) = found else { return false };
     for (img, dest) in &parts {
         scene.image(img, *dest, 1.0);
     }
-    remember(key, parts, pixels, bbox, true);
+    remember(key, parts, true);
     true
 }
 
-fn publish(scene: &mut Scene, key: Key, parts: Vec<Part>, scale: f32, bbox: u64, bake_ns: u128, fill: bool) {
-    let alloc_at = Instant::now();
+fn publish(scene: &mut Scene, key: Key, parts: Vec<Part>, scale: f32) {
     let mut stored = Vec::with_capacity(parts.len());
-    let mut pixels = 0u64;
     for p in parts {
         if p.w <= 0 || p.h <= 0 { continue; }
         debug_assert_eq!(p.px.len(), (p.w * p.h) as usize);
-        pixels += (p.w * p.h) as u64;
         let dest = Rect::new(p.x as f32 / scale, p.y as f32 / scale, p.w as f32 / scale, p.h as f32 / scale);
         let img = Arc::new(Image::new(p.w as u32, p.h as u32, p.px));
         scene.image(&img, dest, 1.0);
         stored.push((img, dest));
     }
-    CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if fill { c.fill_ns += bake_ns; } else { c.stroke_ns += bake_ns; }
-        c.alloc_ns += alloc_at.elapsed().as_nanos();
-        c.max_images = c.max_images.max(stored.len() as u64);
-    });
-    remember(key, stored, pixels, bbox, false);
+    remember(key, stored, false);
 }
 
-fn remember(key: Key, parts: Vec<(Arc<Image>, Rect)>, pixels: u64, bbox: u64, hit: bool) {
+fn remember(key: Key, parts: Vec<(Arc<Image>, Rect)>, hit: bool) {
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        c.images += parts.len() as u64;
-        c.pixels += pixels;
-        c.bbox += bbox;
-        if hit { c.hits += 1; } else { c.misses += 1; }
-        c.cur.push(Baked { key, parts, pixels, bbox });
+        if hit { c.hits += 1; }
+        c.cur.push(Baked { key, parts });
     });
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn scan_segment_scalar(
+    s: &mut Scratch,
+    a: Point,
+    b: Point,
+    xa: i64,
+    xb: i64,
+    ya: i64,
+    yb: i64,
+    x0: i64,
+    y0: i64,
+    w: i64,
+    limit2: f32,
+) {
+    for y in ya..yb {
+        let py = y as f32 + 0.5;
+        let row = ((y - y0) * w) as usize;
+        for x in xa..xb {
+            let d2 = seg_d2(x as f32 + 0.5, py, a, b);
+            if d2 < limit2 {
+                consider(s, row + (x - x0) as usize, d2);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn scan_segment_neon(
+    s: &mut Scratch,
+    a: Point,
+    b: Point,
+    xa: i64,
+    xb: i64,
+    ya: i64,
+    yb: i64,
+    x0: i64,
+    y0: i64,
+    w: i64,
+    limit2: f32,
+) {
+    unsafe {
+        use std::arch::aarch64::*;
+        let (ax, ay) = (a.x, a.y);
+        let (vx, vy) = (b.x - ax, b.y - ay);
+        let l2 = vx * vx + vy * vy;
+        if l2 <= 0.0 {
+            for y in ya..yb {
+                let py = y as f32 + 0.5;
+                let row = ((y - y0) * w) as usize;
+                for x in xa..xb {
+                    let dx = x as f32 + 0.5 - ax;
+                    let dy = py - ay;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < limit2 {
+                        consider(s, row + (x - x0) as usize, d2);
+                    }
+                }
+            }
+            return;
+        }
+        let vax = vdupq_n_f32(ax);
+        let vvx = vdupq_n_f32(vx);
+        let vvy = vdupq_n_f32(vy);
+        let vl2 = vdupq_n_f32(l2);
+        let vlim = vdupq_n_f32(limit2);
+        let vone = vdupq_n_f32(1.0);
+        let vzero = vdupq_n_f32(0.0);
+        let vfour = vdupq_n_f32(4.0);
+        let offsets = vld1q_f32([0.5f32, 1.5, 2.5, 3.5].as_ptr());
+        let weights = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+        let start = vaddq_f32(vdupq_n_f32(xa as f32), offsets);
+        let x_end4 = xa + ((xb - xa) / 4) * 4;
+        for y in ya..yb {
+            let py = y as f32 + 0.5;
+            let wy = py - ay;
+            let vwy = vdupq_n_f32(wy);
+            let row = ((y - y0) * w) as usize;
+            let mut vpx = start;
+            let mut idx = row + (xa - x0) as usize;
+            let mut x = xa;
+            while x < x_end4 {
+                let wx = vsubq_f32(vpx, vax);
+                let dot = vaddq_f32(vmulq_f32(wx, vvx), vmulq_f32(vwy, vvy));
+                let t = vminq_f32(vmaxq_f32(vdivq_f32(dot, vl2), vzero), vone);
+                let dx = vsubq_f32(wx, vmulq_f32(vvx, t));
+                let dy = vsubq_f32(vwy, vmulq_f32(vvy, t));
+                let d2 = vaddq_f32(vmulq_f32(dx, dx), vmulq_f32(dy, dy));
+                let mask = vcgtq_f32(vlim, d2);
+                let bits = vaddvq_u32(vandq_u32(mask, weights));
+                if bits != 0 {
+                    let mut vals = [0.0f32; 4];
+                    vst1q_f32(vals.as_mut_ptr(), d2);
+                    let mut m = bits;
+                    while m != 0 {
+                        let lane = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        consider(s, idx + lane, vals[lane]);
+                    }
+                }
+                vpx = vaddq_f32(vpx, vfour);
+                idx += 4;
+                x += 4;
+            }
+            while x < xb {
+                let d2 = seg_d2(x as f32 + 0.5, py, a, b);
+                if d2 < limit2 {
+                    consider(s, row + (x - x0) as usize, d2);
+                }
+                x += 1;
+            }
+        }
+    }
 }
 
 /// Open stroke. `false` means the caller should use `stroke_poly`.
@@ -200,38 +312,43 @@ pub fn stroke(scene: &mut Scene, pts: &[Point], color: Color, width: f32) -> boo
     if !aligned(x0, y0, w, h, scale) { return false; }
     let n = (w as usize).saturating_mul(h as usize);
     if n == 0 || n > MAX_PIXELS { return false; }
-    let key = key_of(1, pts, color.0, 0, width.to_bits(), scale);
+    let geom = geom_key_of(1, pts, scale);
+    let key = full_key_of(geom, color.0, 0, width.to_bits());
     begin_frame();
     if replay_hit(scene, key) { return true; }
-    let t = Instant::now();
     let parts = SCRATCH.with(|s| {
         let mut s = s.borrow_mut();
-        prepare(&mut s, n);
-        let pad = hw + 2.0;
-        let limit2 = (hw + 0.55) * (hw + 0.55);
-        for i in 0..dev.len() - 1 {
-            let (a, b) = (dev[i], dev[i + 1]);
-            let (minx, maxx) = (a.x.min(b.x) - pad, a.x.max(b.x) + pad);
-            let (miny, maxy) = (a.y.min(b.y) - pad, a.y.max(b.y) + pad);
-            let xa = (minx.floor() as i64).max(x0);
-            let xb = ((maxx.ceil() as i64) + 1).min(x1);
-            let ya = (miny.floor() as i64).max(y0);
-            let yb = ((maxy.ceil() as i64) + 1).min(y1);
-            for y in ya..yb {
-                let py = y as f32 + 0.5;
-                let row = ((y - y0) * w) as usize;
-                for x in xa..xb {
-                    let d2 = seg_d2(x as f32 + 0.5, py, a, b);
-                    // Coverage is zero past hw + 0.5, so a farther sample cannot change the pixel.
-                    if d2 < limit2 {
-                        consider(&mut s, row + (x - x0) as usize, d2, true);
-                    }
-                }
+        if let Some(ls) = s.last_stroke {
+            if ls.geom == geom && ls.stamp == s.stamp && ls.hw >= hw {
+                return parts_from_stroke_scan(&mut s, hw, color, ls.x0, ls.y0, ls.w, ls.h);
             }
         }
-        parts_from_stroke(&mut s, hw, color, x0, y0, w)
+        prepare(&mut s, n);
+        let limit2 = (hw + 0.55) * (hw + 0.55);
+        let reach = hw + 0.55;
+        for i in 0..dev.len() - 1 {
+            let (a, b) = (dev[i], dev[i + 1]);
+            let xa = ((a.x.min(b.x) - reach - 0.5 - 1e-3).ceil() as i64).max(x0);
+            let xb = (((a.x.max(b.x) + reach - 0.5 + 1e-3).floor() as i64) + 1).min(x1);
+            let ya = ((a.y.min(b.y) - reach - 0.5 - 1e-3).ceil() as i64).max(y0);
+            let yb = (((a.y.max(b.y) + reach - 0.5 + 1e-3).floor() as i64) + 1).min(y1);
+            #[cfg(target_arch = "aarch64")]
+            {
+                // SAFETY: NEON is available on aarch64.
+                unsafe {
+                    scan_segment_neon(&mut s, a, b, xa, xb, ya, yb, x0, y0, w, limit2);
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                scan_segment_scalar(&mut s, a, b, xa, xb, ya, yb, x0, y0, w, limit2);
+            }
+        }
+        let out = parts_from_stroke_scan(&mut s, hw, color, x0, y0, w, h);
+        s.last_stroke = Some(LastStroke { geom, hw, x0, y0, w, h, stamp: s.stamp });
+        out
     });
-    publish(scene, key, parts, scale, n as u64, t.elapsed().as_nanos(), false);
+    publish(scene, key, parts, scale);
     true
 }
 
@@ -248,10 +365,10 @@ pub fn fill(scene: &mut Scene, pts: &[Point], top: Color, bottom: Color) -> bool
     if !aligned(x0, y0, w, h, scale) { return false; }
     let n = (w as usize).saturating_mul(h as usize);
     if n == 0 || n > MAX_PIXELS { return false; }
-    let key = key_of(2, pts, top.0, bottom.0, 0, scale);
+    let geom = geom_key_of(2, pts, scale);
+    let key = full_key_of(geom, top.0, bottom.0, 0);
     begin_frame();
     if replay_hit(scene, key) { return true; }
-    let t = Instant::now();
     let solid = top == bottom;
     // `vertical` stays false when the colours differ: that is the rasterizer's diagonal gradient.
     let vertical = solid;
@@ -268,50 +385,51 @@ pub fn fill(scene: &mut Scene, pts: &[Point], top: Color, bottom: Color) -> bool
             fill_row(&mut s.inside, stamp, &xs, y, y0, x0, x1, w);
             s.buckets[(y - y0) as usize] = xs;
         }
-        let pad = 2.0;
+        // Only pixels within half a pixel of an edge can be partially covered; the rest use
+        // the inside bit alone. Those are the sole pixels whose distance is needed.
         let count = dev.len();
         for i in 0..count {
             let (a, b) = (dev[i], dev[(i + 1) % count]);
-            let (minx, maxx) = (a.x.min(b.x) - pad, a.x.max(b.x) + pad);
-            let (miny, maxy) = (a.y.min(b.y) - pad, a.y.max(b.y) + pad);
-            let xa = (minx.floor() as i64).max(x0);
-            let xb = ((maxx.ceil() as i64) + 1).min(x1);
-            let ya = (miny.floor() as i64).max(y0);
-            let yb = ((maxy.ceil() as i64) + 1).min(y1);
+            let xa = ((a.x.min(b.x) - 1.0 - 1e-3).ceil() as i64).max(x0);
+            let xb = (((a.x.max(b.x) + 1e-3).floor() as i64) + 1).min(x1);
+            let ya = ((a.y.min(b.y) - 1.0 - 1e-3).ceil() as i64).max(y0);
+            let yb = (((a.y.max(b.y) + 1e-3).floor() as i64) + 1).min(y1);
             for y in ya..yb {
                 let py = y as f32 + 0.5;
                 let row = ((y - y0) * w) as usize;
                 for x in xa..xb {
                     let d2 = seg_d2(x as f32 + 0.5, py, a, b);
-                    // Farther than the antialiased edge, the fill uses the inside bit alone.
-                    if d2 <= 0.30 {
-                        consider(&mut s, row + (x - x0) as usize, d2, false);
+                    if d2 <= 0.25 {
+                        consider(&mut s, row + (x - x0) as usize, d2);
                     }
                 }
             }
         }
         let mut parts = Vec::new();
+        let mut active: Vec<(i64, i64, usize)> = Vec::new();
+        let mut next_active: Vec<(i64, i64, usize)> = Vec::new();
         let width = w as usize;
         s.row.resize(width, 0);
         for y in y0..y1 {
+            next_active.clear();
             let row_i = ((y - y0) * w) as usize;
+            let py = y as f32 + 0.5;
+            let mut run_start: Option<usize> = None;
+            let mut last_nz = 0usize;
             for x in 0..width {
                 let i = row_i + x;
-                let d = if s.seen[i] == stamp { s.dist[i].sqrt() } else { f32::MAX };
                 let inside = s.inside[i] == stamp;
-                let cov = if d <= 0.51 {
-                    let signed = if inside { -d } else { d };
-                    (0.5 - signed).clamp(0.0, 1.0)
-                } else if inside {
-                    1.0
+                let cov = if inside {
+                    if s.seen[i] == stamp { (0.5 + s.dist[i].sqrt()).clamp(0.0, 1.0) } else { 1.0 }
+                } else if s.seen[i] == stamp {
+                    (0.5 - s.dist[i].sqrt()).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
-                s.row[x] = if cov <= 0.0 {
+                let p = if cov <= 0.0 {
                     0
                 } else {
                     let px = (x0 + x as i64) as f32 + 0.5;
-                    let py = y as f32 + 0.5;
                     let col = if solid {
                         top
                     } else {
@@ -320,12 +438,27 @@ pub fn fill(scene: &mut Scene, pts: &[Point], top: Color, bottom: Color) -> bool
                     };
                     premul(col, cov)
                 };
+                s.row[x] = p;
+                if p != 0 {
+                    if run_start.is_none() {
+                        run_start = Some(x);
+                    }
+                    last_nz = x + 1;
+                } else if let Some(st) = run_start {
+                    if x + 1 - last_nz > GAP {
+                        add_run(&mut parts, &active, &mut next_active, x0 + st as i64, y, &s.row[st..last_nz]);
+                        run_start = None;
+                    }
+                }
             }
-            emit_row(&mut parts, &s.row, x0, y);
+            if let Some(st) = run_start {
+                add_run(&mut parts, &active, &mut next_active, x0 + st as i64, y, &s.row[st..last_nz]);
+            }
+            std::mem::swap(&mut active, &mut next_active);
         }
         parts
     });
-    publish(scene, key, parts, scale, n as u64, t.elapsed().as_nanos(), true);
+    publish(scene, key, parts, scale);
     true
 }
 
@@ -343,87 +476,101 @@ fn prepare(s: &mut Scratch, n: usize) {
     if s.inside.len() < n {
         s.inside.resize(n, 0);
     }
-    s.touched.clear();
 }
 
-fn consider(s: &mut Scratch, i: usize, d: f32, record: bool) {
+fn consider(s: &mut Scratch, i: usize, d: f32) {
     if s.seen[i] != s.stamp {
         s.seen[i] = s.stamp;
         s.dist[i] = d;
-        if record {
-            s.touched.push(i as u32);
-        }
     } else if d < s.dist[i] {
         s.dist[i] = d;
     }
 }
 
-fn parts_from_stroke(s: &mut Scratch, hw: f32, color: Color, x0: i64, y0: i64, w: i64) -> Vec<Part> {
-    s.touched.sort_unstable();
+fn add_run(parts: &mut Vec<Part>, active: &[(i64, i64, usize)], next: &mut Vec<(i64, i64, usize)>, x: i64, y: i64, row: &[u32]) {
+    if row.is_empty() {
+        return;
+    }
+    let w = row.len() as i64;
+    if let Some(&(_, _, idx)) = active.iter().find(|&&(ax, aw, _)| ax == x && aw == w) {
+        let part = &mut parts[idx];
+        debug_assert_eq!(part.y + part.h, y);
+        part.px.extend_from_slice(row);
+        part.h += 1;
+        next.push((x, w, idx));
+    } else {
+        let idx = parts.len();
+        parts.push(Part { x, y, w, h: 1, px: row.to_vec() });
+        next.push((x, w, idx));
+    }
+}
+
+fn parts_from_stroke_scan(s: &mut Scratch, hw: f32, color: Color, x0: i64, y0: i64, w: i64, h: i64) -> Vec<Part> {
     let mut parts = Vec::new();
-    let mut run = Vec::new();
+    let mut active: Vec<(i64, i64, usize)> = Vec::new();
+    let mut next_active: Vec<(i64, i64, usize)> = Vec::new();
+    let mut run: Vec<u32> = Vec::new();
     let mut run_x = 0i64;
-    let mut run_y = 0i64;
-    let mut prev = u32::MAX;
-    for k in 0..s.touched.len() {
-        let i = s.touched[k];
-        let cov = (0.5 - (s.dist[i as usize].sqrt() - hw)).clamp(0.0, 1.0);
-        let p = if cov > 0.0 { premul(color, cov) } else { 0 };
-        let x = x0 + (i as i64 % w);
-        let y = y0 + (i as i64 / w);
-        // A short gap is still empty coverage. Absorbing it cuts image count without changing pixels.
-        let continues = p != 0 && !run.is_empty() && y == run_y && i > prev && i - prev <= 9;
-        if continues {
-            run.extend(std::iter::repeat_n(0, (i - prev - 1) as usize));
-            run.push(p);
-            prev = i;
-            continue;
+    let af = color.alpha_f();
+    let (cr, cg, cb) = (color.r() as f32, color.g() as f32, color.b() as f32);
+    let lim2 = (hw + 0.55) * (hw + 0.55);
+    let stamp = s.stamp;
+    let width = w as usize;
+    for row in 0..h {
+        next_active.clear();
+        let row_start = (row as usize) * width;
+        let y = y0 + row;
+        let mut last_nz: Option<usize> = None;
+        for x in 0..width {
+            let idx = row_start + x;
+            let p = if s.seen[idx] == stamp {
+                let d2 = s.dist[idx];
+                if d2 <= lim2 {
+                    let cov = (0.5 - (d2.sqrt() - hw)).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let a = af * cov;
+                        let pa = (a * 255.0).round() as u32;
+                        let ch = |c: f32| (c * a).round() as u32;
+                        (pa << 24) | (ch(cr) << 16) | (ch(cg) << 8) | ch(cb)
+                    } else { 0 }
+                } else { 0 }
+            } else { 0 };
+            if p != 0 {
+                match last_nz {
+                    Some(prev) if x - 1 - prev <= 9 => {
+                        run.extend(std::iter::repeat_n(0, x - prev - 1));
+                    }
+                    _ => {
+                        if !run.is_empty() {
+                            add_run(&mut parts, &active, &mut next_active, run_x, y, &run);
+                            run.clear();
+                        }
+                        run_x = x0 + x as i64;
+                        last_nz = Some(x);
+                        run.push(p);
+                        continue;
+                    }
+                }
+                run.push(p);
+                last_nz = Some(x);
+            } else if let Some(prev) = last_nz {
+                if x - prev > 9 && !run.is_empty() {
+                    add_run(&mut parts, &active, &mut next_active, run_x, y, &run);
+                    run.clear();
+                    last_nz = None;
+                }
+            }
         }
         if !run.is_empty() {
-            push_run(&mut parts, run_x, run_y, &run);
+            add_run(&mut parts, &active, &mut next_active, run_x, y, &run);
             run.clear();
         }
-        if p == 0 {
-            prev = u32::MAX;
-            continue;
-        }
-        run_x = x;
-        run_y = y;
-        run.push(p);
-        prev = i;
-    }
-    if !run.is_empty() {
-        push_run(&mut parts, run_x, run_y, &run);
+        std::mem::swap(&mut active, &mut next_active);
     }
     parts
 }
 
-/// Stack a row onto the previous rectangle when it is the same x and width.
-/// shortcut: a row with several spans only stacks its last span, because earlier spans are no longer last. Upgrade when one shape emits tens of thousands of images.
-fn push_run(parts: &mut Vec<Part>, x: i64, y: i64, row: &[u32]) {
-    if row.is_empty() { return; }
-    if let Some(last) = parts.last_mut() {
-        if last.y + last.h == y && last.x == x && last.w == row.len() as i64 {
-            last.px.extend_from_slice(row);
-            last.h += 1;
-            return;
-        }
-    }
-    parts.push(Part { x, y, w: row.len() as i64, h: 1, px: row.to_vec() });
-}
-
-fn emit_row(parts: &mut Vec<Part>, row: &[u32], x0: i64, y: i64) {
-    let mut x = 0usize;
-    while x < row.len() {
-        while x < row.len() && row[x] == 0 { x += 1; }
-        if x >= row.len() { break; }
-        let start = x;
-        while x < row.len() && row[x] != 0 { x += 1; }
-        push_run(parts, x0 + start as i64, y, &row[start..x]);
-    }
-}
-
-fn key_of(kind: u64, pts: &[Point], a: u32, b: u32, width: u32, scale: f32) -> Key {
+fn geom_key_of(kind: u64, pts: &[Point], scale: f32) -> Key {
     let feed = |mut h: u64| {
         let mut mix = |x: u64| {
             h ^= x;
@@ -431,9 +578,6 @@ fn key_of(kind: u64, pts: &[Point], a: u32, b: u32, width: u32, scale: f32) -> K
         };
         mix(kind);
         mix(pts.len() as u64);
-        mix(a as u64);
-        mix(b as u64);
-        mix(width as u64);
         mix(scale.to_bits() as u64);
         for p in pts {
             mix(p.x.to_bits() as u64);
@@ -442,6 +586,21 @@ fn key_of(kind: u64, pts: &[Point], a: u32, b: u32, width: u32, scale: f32) -> K
         h
     };
     Key { a: feed(0xcbf29ce484222325), b: feed(0x84222325cbf29ce4) }
+}
+
+fn full_key_of(geom: Key, a: u32, b: u32, width: u32) -> Key {
+    let feed = |mut h: u64, seed: u64| {
+        let mut mix = |x: u64| {
+            h ^= x;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        mix(seed);
+        mix(a as u64);
+        mix(b as u64);
+        mix(width as u64);
+        h
+    };
+    Key { a: feed(geom.a, 0xcbf29ce484222325), b: feed(geom.b, 0x84222325cbf29ce4) }
 }
 
 fn scaled(pts: &[Point], scale: f32) -> Option<Vec<Point>> {
@@ -497,8 +656,8 @@ fn seg_d2(px: f32, py: f32, a: Point, b: Point) -> f32 {
 
 fn premul(col: Color, cov: f32) -> u32 {
     let a = col.alpha_f() * cov;
-    let pa = (a * 255.0).round().clamp(0.0, 255.0) as u32;
-    let ch = |c: u8| (c as f32 * a).round().clamp(0.0, 255.0) as u32;
+    let pa = (a * 255.0).round() as u32;
+    let ch = |c: u8| (c as f32 * a).round() as u32;
     (pa << 24) | (ch(col.r()) << 16) | (ch(col.g()) << 8) | ch(col.b())
 }
 
@@ -527,27 +686,6 @@ fn bucket_crossings(s: &mut Scratch, pts: &[Point], y0: i64, y1: i64) {
             let py = y as f32 + 0.5;
             let x = (b.x - a.x) * (py - a.y) / (b.y - a.y) + a.x;
             s.buckets[(y - y0) as usize].push(x);
-        }
-    }
-}
-
-fn fill_row(mark: &mut [u32], stamp: u32, xs: &[f32], y: i64, y0: i64, x0: i64, x1: i64, w: i64) {
-    let row = ((y - y0) * w) as usize;
-    let n = xs.len();
-    // Spans where the number of crossings strictly to the right of the pixel centre is odd.
-    for i in 0..=n {
-        let hits = n - i;
-        if hits.is_multiple_of(2) {
-            continue;
-        }
-        let left = if i == 0 { f32::NEG_INFINITY } else { xs[i - 1] };
-        let right = if i == n { f32::INFINITY } else { xs[i] };
-        let mut xa = if left.is_finite() { (left - 0.5).ceil() as i64 } else { x0 };
-        let mut xb = if right.is_finite() { (right - 0.5).ceil() as i64 } else { x1 };
-        xa = xa.max(x0);
-        xb = xb.min(x1);
-        for x in xa..xb {
-            mark[row + (x - x0) as usize] = stamp;
         }
     }
 }

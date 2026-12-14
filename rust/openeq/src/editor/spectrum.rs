@@ -10,6 +10,7 @@ use crate::dsp::resonance::DISPLAY_BANDS;
 use crate::shared::Shared;
 use openplugin::dri::goodlookindri::color::Color as C;
 use openplugin::dri::goodlookindri::scene::{Point, Scene};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 const MIN_FREQ: f32 = 20.0;
@@ -86,6 +87,28 @@ impl Default for Cache {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PathGeomKey {
+    resolution: i32,
+    sr_bits: u64,
+    tilt_bits: u32,
+    centre_bits: u32,
+    range_bits: u32,
+    r_bits: (u32, u32, u32, u32),
+}
+
+#[derive(Clone, Copy)]
+struct PathGeomPoint {
+    bin: u16,
+    x: f32,
+    tilt: f32,
+}
+
+struct PathGeom {
+    key: PathGeomKey,
+    points: Vec<PathGeomPoint>,
+}
+
 pub struct Analyzer {
     fft: Fft,
     window: Vec<f32>,
@@ -109,6 +132,7 @@ pub struct Analyzer {
     terrain: Vec<f32>,
     terrain_write: usize,
     terrain_tick: i64,
+    path_geom: RefCell<Option<PathGeom>>,
 }
 
 impl Default for Analyzer {
@@ -139,6 +163,7 @@ impl Default for Analyzer {
             terrain: vec![0.0; TERRAIN_COLUMNS * SPECTRO_ROWS],
             terrain_write: 0,
             terrain_tick: 0,
+            path_geom: RefCell::new(None),
         }
     }
 }
@@ -325,22 +350,49 @@ impl Analyzer {
 
     fn path(&self, mags: &[f32], r: R, sample_rate: f32, tilt: f32, centre: f32) -> Vec<Point> {
         let sr = if sample_rate > 0.0 { sample_rate as f64 } else { 44100.0 };
-        let stride = 1usize << RESOLUTION.load(Ordering::Relaxed);
-        let mut pts = Vec::new();
-        let mut i = 1;
-        while i < HALF {
+        let resolution = RESOLUTION.load(Ordering::Relaxed);
+        let stride = 1usize << resolution;
+        let range = display_settings().range_db;
+        let key = PathGeomKey {
+            resolution,
+            sr_bits: sr.to_bits(),
+            tilt_bits: tilt.to_bits(),
+            centre_bits: centre.to_bits(),
+            range_bits: range.to_bits(),
+            r_bits: (r.0.to_bits(), r.1.to_bits(), r.2.to_bits(), r.3.to_bits()),
+        };
+        let mut cache = self.path_geom.borrow_mut();
+        if cache.as_ref().is_none_or(|g| g.key != key) {
+            let (lo, hi) = (MIN_FREQ.log10(), MAX_FREQ.log10());
+            let pivot = centre.max(1.0);
+            let mut points = Vec::new();
+            let mut i = 1;
+            while i < HALF {
+                let f = ((i as f64 + 0.5 * (stride - 1) as f64) * sr / SIZE as f64) as f32;
+                if (MIN_FREQ..=MAX_FREQ).contains(&f) {
+                    let x = r.0 + r.2 * (f.clamp(MIN_FREQ, MAX_FREQ).log10() - lo) / (hi - lo);
+                    let tilt_term = tilt * (f.max(1.0) / pivot).log2();
+                    points.push(PathGeomPoint { bin: i as u16, x, tilt: tilt_term });
+                }
+                i += stride;
+            }
+            *cache = Some(PathGeom { key, points });
+        }
+        let geom = cache.as_ref().unwrap();
+        let bottom = -range;
+        let mut pts = Vec::with_capacity(geom.points.len());
+        for gp in &geom.points {
+            let i = gp.bin as usize;
             let mut peak = mags[i];
             for k in 1..stride {
                 if i + k < HALF {
                     peak = peak.max(mags[i + k]);
                 }
             }
-            let f = ((i as f64 + 0.5 * (stride - 1) as f64) * sr / SIZE as f64) as f32;
-            if (MIN_FREQ..=MAX_FREQ).contains(&f) {
-                let shown = apply_display_tilt(peak, f, tilt, centre);
-                pts.push(Point::new(r.0 + frequency_to_x(f, r.2), r.1 + db_to_y(shown, r.3)));
-            }
-            i += stride;
+            let shown = peak + gp.tilt;
+            let c = shown.clamp(bottom, MAX_DB);
+            let y = r.1 + r.3 * (1.0 - (c - bottom) / (MAX_DB - bottom));
+            pts.push(Point::new(gp.x, y));
         }
         pts
     }
