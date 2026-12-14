@@ -20,7 +20,7 @@ fn median(v: &mut [f64]) -> f64 {
         return 0.0;
     }
     let mid = v.len() / 2;
-    if v.len() % 2 == 0 { (v[mid - 1] + v[mid]) * 0.5 } else { v[mid] }
+    if v.len().is_multiple_of(2) { (v[mid - 1] + v[mid]) * 0.5 } else { v[mid] }
 }
 
 fn noise(seed: &mut u32, n: usize) -> (Vec<f32>, Vec<f32>) {

@@ -374,9 +374,7 @@ fn parts_from_stroke(s: &mut Scratch, hw: f32, color: Color, x0: i64, y0: i64, w
         // A short gap is still empty coverage. Absorbing it cuts image count without changing pixels.
         let continues = p != 0 && !run.is_empty() && y == run_y && i > prev && i - prev <= 9;
         if continues {
-            for _ in prev + 1..i {
-                run.push(0);
-            }
+            run.extend(std::iter::repeat_n(0, (i - prev - 1) as usize));
             run.push(p);
             prev = i;
             continue;
@@ -539,7 +537,7 @@ fn fill_row(mark: &mut [u32], stamp: u32, xs: &[f32], y: i64, y0: i64, x0: i64, 
     // Spans where the number of crossings strictly to the right of the pixel centre is odd.
     for i in 0..=n {
         let hits = n - i;
-        if hits % 2 == 0 {
+        if hits.is_multiple_of(2) {
             continue;
         }
         let left = if i == 0 { f32::NEG_INFINITY } else { xs[i - 1] };
