@@ -213,26 +213,31 @@ impl Analyzer {
     /// One timer tick. Returns whether the picture moved.
     pub fn tick(&mut self, sh: &Shared, source: i32, sample_rate: f32, tilt: f32, centre: f32) -> bool {
         if self.frozen {
-            return source >= 3;
+            return false;
         }
         let amount = speed_blend();
         let mut fresh = vec![0.0f32; HALF];
         let blend = |shown: &mut Vec<f32>, fresh: &[f32]| {
+            let mut moved = false;
             for (s, f) in shown.iter_mut().zip(fresh) {
-                *s += amount * (f - *s);
+                let n = *s + amount * (f - *s);
+                moved |= n.to_bits() != s.to_bits();
+                *s = n;
             }
+            moved
         };
+        let mut moved = false;
         self.compute(&sh.pre_l, &sh.pre_r, 0, &mut fresh);
-        blend(&mut self.pre, &fresh);
+        moved |= blend(&mut self.pre, &fresh);
         self.compute(&sh.post_l, &sh.post_r, 1, &mut fresh);
-        blend(&mut self.post, &fresh);
+        moved |= blend(&mut self.post, &fresh);
         self.compute(&sh.side_l, &sh.side_r, 2, &mut fresh);
-        blend(&mut self.side, &fresh);
+        moved |= blend(&mut self.side, &fresh);
         if sh.split_spectrum_active.load(Ordering::Relaxed) {
             self.compute(&sh.split_trans_l, &sh.split_trans_r, 3, &mut fresh);
-            blend(&mut self.trans, &fresh);
+            moved |= blend(&mut self.trans, &fresh);
             self.compute(&sh.split_tonal_l, &sh.split_tonal_r, 4, &mut fresh);
-            blend(&mut self.tonal, &fresh);
+            moved |= blend(&mut self.tonal, &fresh);
         }
         let sr = if sample_rate > 0.0 { sample_rate } else { 44100.0 };
         let bin_hz = sr / SIZE as f32;
@@ -273,7 +278,9 @@ impl Analyzer {
             self.terrain_tick += 1;
             self.spectro_count = (self.spectro_count + 1).min(SPECTRO_ROWS);
         }
-        true
+        // A scrolling waterfall or spectrogram changes every tick. A line plot changes only
+        // when a displayed bin's bits change, so a settled trace does not ask for a repaint.
+        if source >= 3 { true } else { moved }
     }
 
     /// Frequency of the held local maximum closest to `hz`, or `hz` when the trace is quiet.
@@ -409,7 +416,7 @@ impl Analyzer {
             }
             cut.push(Point::new(r.0 + r.2, top));
             let col = c(0xffb58cff);
-            s.fill_poly(cut.clone(), alpha(col, 0.10), alpha(col, 0.55));
+            gfx::fill_polygon(s, &cut, alpha(col, 0.10), alpha(col, 0.55));
             // Only the hanging edge: the top of the curtain is the top of the plot.
             gfx::polyline(s, &cut[1..cut.len() - 1], alpha(col, 0.9), 1.2);
             if deepest > 0.2 {

@@ -2,8 +2,8 @@
 
 use super::actions::*;
 use super::gfx::{self, take_bottom, take_left, take_right, take_top, Align, R};
-use super::theme::{alpha, brighter};
-use super::widgets::{Hit, Kind, Meter, Ui};
+use super::theme::{self, alpha, brighter};
+use super::widgets::{Hit, Kind, Meter, Region, Ui};
 use super::{graph, panels, spectrum, OpenEqEditor};
 use crate::engine::build_idle_graph;
 use crate::params::g;
@@ -31,6 +31,68 @@ pub const BAR_H: f32 = 42.0;
 const CENTRE_LEAD: f32 = 92.0 + 56.0 + 76.0 + 164.0 + 4.0 * 8.0;
 /// The right group: MON 48, polarity 30, BYPASS 62, Full 44, Settings 62, 6 apart.
 const RIGHT_W: f32 = 48.0 + 30.0 + 62.0 + 44.0 + 62.0 + 4.0 * 6.0;
+
+/// A slice of the vertical chassis gradient: the edge colours are sampled from the full-window
+/// gradient, so splitting the background around opaque regions keeps the same colours per pixel.
+fn chassis_rect(s: &mut Scene, x: f32, y: f32, w: f32, h: f32, top: C, bottom: C, full_h: f32) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let at = |y: f32| theme::lerp(top, bottom, (y / full_h).clamp(0.0, 1.0));
+    s.fill_rect(gfx::rect((x, y, w, h)), at(y), at(y + h), true);
+}
+
+/// The part of a filled circle that falls inside horizontal band `y0..y1`, as a short arc polygon.
+/// The background's three vignette circles are almost entirely covered by opaque chrome; only the
+/// 4px bands above and below the scope show them, so rasterising just those intersections is cheap.
+fn ellipse_band(s: &mut Scene, cx: f32, cy: f32, r: f32, y0: f32, y1: f32, color: C) {
+    let (lo, hi) = (y0.min(y1).max(cy - r), y0.max(y1).min(cy + r));
+    if hi <= lo {
+        return;
+    }
+    let r2 = r * r;
+    let half = |y: f32| (r2 - (y - cy) * (y - cy)).max(0.0).sqrt();
+    if half(lo) <= 0.0 && half(hi) <= 0.0 {
+        return;
+    }
+    let n = ((hi - lo).ceil() as usize).clamp(2, 8);
+    let mut pts = Vec::with_capacity(2 * (n + 1));
+    for k in 0..=n {
+        let y = lo + (hi - lo) * k as f32 / n as f32;
+        pts.push(Point::new(cx + half(y), y));
+    }
+    for k in (0..=n).rev() {
+        let y = lo + (hi - lo) * k as f32 / n as f32;
+        pts.push(Point::new(cx - half(y), y));
+    }
+    s.fill_poly(pts, color, color);
+}
+
+/// The small area outside a rounded corner inside its corner square, filled with the chassis
+/// colour. Used when the scope interior comes from the framebuffer's clear colour.
+fn corner_cut(s: &mut Scene, gb: R, rad: f32, dx: f32, dy: f32, color: C) {
+    use std::f32::consts::{PI, TAU};
+    let corner = (
+        if dx < 0.0 { gb.0 } else { gb.0 + gb.2 },
+        if dy < 0.0 { gb.1 } else { gb.1 + gb.3 },
+    );
+    let (cx, cy) = (corner.0 - dx * rad, corner.1 - dy * rad);
+    let start = 0.0f32.atan2(dx);
+    let mut end = dy.atan2(0.0);
+    while end - start > PI {
+        end -= TAU;
+    }
+    while end - start < -PI {
+        end += TAU;
+    }
+    let mut pts = Vec::with_capacity(8);
+    pts.push(Point::new(corner.0, corner.1));
+    for k in 0..=4 {
+        let a = start + (end - start) * k as f32 / 4.0;
+        pts.push(Point::new(cx + rad * a.cos(), cy + rad * a.sin()));
+    }
+    s.fill_poly(pts, color, color);
+}
 
 impl OpenEqEditor {
     /// 0 in the narrowest window (1100 points), 1 in the widest (1900): the badge and Engine widen.
@@ -129,90 +191,131 @@ impl OpenEqEditor {
         notes.join(". ")
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// Full paint for tests that read hit regions. The frame path uses [`Self::paint_pass`].
+    #[cfg(test)]
     pub(super) fn paint(&mut self, s: &mut Scene) {
+        self.regions = self.paint_pass(s, true, true, true);
+    }
+
+    /// `plate` is the chassis (cached). `meters` is the rails. `plot` is the spectrum, the curves,
+    /// and everything drawn above them. The HUD is in `plot` because its stroke sits on the plot edge.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn paint_pass(&mut self, s: &mut Scene, plate: bool, meters: bool, plot: bool) -> Vec<Region> {
         let values = self.values.clone();
         let mut ui = Ui::new(&values, self.hover, self.pressed.clone());
         let p = ui.p;
         let l = self.layout();
         let full: R = (0.0, 0.0, self.width, self.height);
-        s.fill_rect(gfx::rect(full), p.chassis_top, p.chassis_bottom, true);
-        let (cx, cy) = (self.width * 0.5, self.height * 0.5);
-        for i in 0..3 {
-            let rr = self.width * 0.72 * (0.42 + 0.2 * i as f32);
-            s.fill_ellipse_solid(gfx::rect(gfx::circle_r(cx, cy, rr)), alpha(C(0xff000000), 0.05 + 0.1 * i as f32 * 0.3));
-        }
-        gfx::stroke_round(s, full, 0.0, p.chassis_rim, 1.0);
-        self.paint_top_bar(s, &mut ui, &l);
-
-        // Scope.
         let gb = l.graph_bounds;
-        gfx::fill_round(s, gb, 6.0, p.scope_fill);
+        if plate {
+        let (cx, cy) = (self.width * 0.5, self.height * 0.5);
+        let outer_r = self.width * 0.72 * 0.82;
+        let outer_covers = outer_r >= (cx * cx + cy * cy).sqrt() + 1.0;
+        // On normal window sizes the outermost vignette circle covers every pixel, so fold its
+        // black alpha into the chassis colours; the opaque scope/top bar hide the middle of the
+        // other two, leaving only the 4px bands above and below the scope to draw.
+        if outer_covers && self.width >= 900.0 && self.height >= 500.0 {
+            let outer = alpha(C(0xff000000), 0.05 + 0.1 * 2.0 * 0.3);
+            let keep = 1.0 - outer.alpha_f();
+            let dim = |c: C| theme::lerp(C(0xff000000), c, keep);
+            let (ct, cb) = (dim(p.chassis_top), dim(p.chassis_bottom));
+            // The scope interior is the framebuffer's clear colour, so only the strips outside the
+            // scope (and the four rounded corner cut-offs) need the chassis gradient.
+            self.canvas.set_background(p.scope_fill.0 & 0x00ff_ffff);
+            chassis_rect(s, 0.0, BAR_H, self.width, (gb.1 - BAR_H).max(0.0), ct, cb, self.height);
+            chassis_rect(s, 0.0, gb.1 + gb.3, self.width, (self.height - gb.1 - gb.3).max(0.0), ct, cb, self.height);
+            chassis_rect(s, 0.0, gb.1, gb.0, gb.3, ct, cb, self.height);
+            chassis_rect(s, gb.0 + gb.2, gb.1, (self.width - gb.0 - gb.2).max(0.0), gb.3, ct, cb, self.height);
+            let at_y = |y: f32| theme::lerp(ct, cb, (y / self.height).clamp(0.0, 1.0));
+            for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let y = if dy < 0.0 { gb.1 } else { gb.1 + gb.3 };
+                corner_cut(s, gb, 6.0, dx, dy, at_y(y));
+            }
+            for i in 0..2 {
+                let rr = self.width * 0.72 * (0.42 + 0.2 * i as f32);
+                let col = alpha(C(0xff000000), 0.05 + 0.1 * i as f32 * 0.3);
+                ellipse_band(s, cx, cy, rr, BAR_H, gb.1, col);
+                ellipse_band(s, cx, cy, rr, gb.1 + gb.3, self.height, col);
+            }
+            // The rim shows only below the opaque top bar (and the bottom row).
+            let rim = alpha(p.chassis_rim, 0.5);
+            gfx::fill(s, (0.0, self.height - 1.0, self.width, 1.0), rim);
+            gfx::fill(s, (0.0, BAR_H, 1.0, (self.height - BAR_H - 1.0).max(0.0)), rim);
+            gfx::fill(s, (self.width - 1.0, BAR_H, 1.0, (self.height - BAR_H - 1.0).max(0.0)), rim);
+        } else {
+            s.fill_rect(gfx::rect(full), p.chassis_top, p.chassis_bottom, true);
+            for i in 0..3 {
+                let rr = self.width * 0.72 * (0.42 + 0.2 * i as f32);
+                s.fill_ellipse_solid(gfx::rect(gfx::circle_r(cx, cy, rr)), alpha(C(0xff000000), 0.05 + 0.1 * i as f32 * 0.3));
+            }
+            gfx::stroke_round(s, full, 0.0, p.chassis_rim, 1.0);
+            gfx::fill_round(s, gb, 6.0, p.scope_fill);
+        }
+        self.paint_top_bar(s, &mut ui, &l);
         s.fill_round(gfx::rect((gb.0, gb.1, gb.2, 34.0)), 6.0, alpha(p.scope_inner, 0.45), alpha(p.scope_inner, 0.0), true);
         s.glow_round(gfx::rect(gfx::reduced(gb, gb.2 * 0.25, gb.3 * 0.25)), 6.0, alpha(p.signal_glow, 0.10), gb.3 * 0.4, Default::default());
-        gfx::stroke_round(s, gb, 6.0, p.scope_border, 1.0);
-        gfx::stroke_round(s, gfx::reduced(gb, 1.5, 1.5), 5.0, C(0x2affffff), 0.75);
-
-        self.paint_input(s, &mut ui, l.input_rail);
-        self.paint_output(s, &mut ui, l.output_rail);
-
-        // Analyzer and graph.
-        let plot = l.plot;
-        if let Some(sh) = self.ctl.clone() {
-            s.clip_round(gfx::rect(plot), 4.0);
-            let source = sh.spectrum_source.load(Ordering::Relaxed);
-            self.analyzer.paint(s, plot, &sh, source, sh.base_sample_rate.load(), sh.display_tilt.load(), crate::settings::spectrum_centre_hz());
-            self.graph.rect = plot;
-            let snap = sh.graph.read();
-            // The graph paints with its own state; the context only reads.
-            let mut graph = std::mem::take(&mut self.graph);
-            graph.paint(s, &super::actions::ReadCtx { ed: self }, &snap);
-            self.graph = graph;
-            s.pop_clip();
+        gfx::stroke_ring(s, gb, 6.0, p.scope_border, 1.0);
+        gfx::stroke_ring(s, gfx::reduced(gb, 1.5, 1.5), 5.0, C(0x2affffff), 0.75);
         }
-        let notice = self.restriction_notice();
-        if !notice.is_empty() {
-            let r = (gb.0 + 10.0, gb.1 + 8.0, (gfx::text_width(&notice, 10.5) + 22.0).min(gb.2 - 350.0).max(0.0), 22.0);
-            gfx::fill_round(s, r, 11.0, p.popover_bg);
-            gfx::stroke_round(s, r, 11.0, alpha(p.warn, 0.7), 1.0);
-            gfx::text(s, gfx::reduced(r, 11.0, 0.0), &notice, 10.5, p.menu_text, Align::Left);
+        if meters {
+            self.paint_input(s, &mut ui, l.input_rail);
+            self.paint_output(s, &mut ui, l.output_rail);
         }
-        self.paint_hud(s, &mut ui, l.hud);
-
-        if let Some(k) = l.keys {
-            self.paint_keys(s, k);
-        }
-
-        panels::paint_inspector(self, s, &mut ui, l.inspector);
-        // Popovers float over the inspector, under the settings sheet, alerts and menus.
-        if let Some(r) = l.engine_popover {
-            paint_engine_popover(s, &mut ui, r);
-        }
-        if let Some(r) = l.io_popover {
-            paint_io_popover(s, &mut ui, r);
-        }
-
-        if self.settings_open {
-            panels::paint_settings(self, s, &mut ui, full);
-        }
-        if let Some((title, body)) = self.alert.clone() {
-            let w = 420.0f32;
-            let lines = goodlookindri_shell::text::wrap(&body, 12.0, w - 32.0);
-            let h = 86.0 + lines.len() as f32 * 16.0;
-            let r = ((self.width - w) * 0.5, (self.height - h) * 0.5, w, h);
-            gfx::fill(s, full, alpha(C(0xff000000), 0.35));
-            gfx::fill_round(s, r, 6.0, C(0xff1b2125));
-            gfx::stroke_round(s, r, 6.0, C(0xff3a454c), 1.0);
-            gfx::text(s, (r.0 + 16.0, r.1 + 10.0, w - 32.0, 20.0), &title, 13.0, C(0xffffffff), Align::Left);
-            for (i, line) in lines.iter().enumerate() {
-                gfx::text(s, (r.0 + 16.0, r.1 + 38.0 + i as f32 * 16.0, w - 32.0, 16.0), line, 12.0, C(0xffd0d6da), Align::Left);
+        if plot {
+            let gb = l.graph_bounds;
+            let plot = l.plot;
+            if let Some(sh) = self.ctl.clone() {
+                s.clip_round(gfx::rect(plot), 4.0);
+                let source = sh.spectrum_source.load(Ordering::Relaxed);
+                self.analyzer.paint(s, plot, &sh, source, sh.base_sample_rate.load(), sh.display_tilt.load(), crate::settings::spectrum_centre_hz());
+                self.graph.rect = plot;
+                let snap = sh.graph.read();
+                // The graph paints with its own state; the context only reads.
+                let mut graph = std::mem::take(&mut self.graph);
+                graph.paint(s, &super::actions::ReadCtx { ed: self }, &snap);
+                self.graph = graph;
+                s.pop_clip();
             }
-            ui.button(s, (r.0 + w - 86.0, r.1 + h - 34.0, 70.0, 24.0), "OK", true, B_ALERT_OK, "");
+            let notice = self.restriction_notice();
+            if !notice.is_empty() {
+                let r = (gb.0 + 10.0, gb.1 + 8.0, (gfx::text_width(&notice, 10.5) + 22.0).min(gb.2 - 350.0).max(0.0), 22.0);
+                gfx::fill_round(s, r, 11.0, p.popover_bg);
+                gfx::stroke_round(s, r, 11.0, alpha(p.warn, 0.7), 1.0);
+                gfx::text(s, gfx::reduced(r, 11.0, 0.0), &notice, 10.5, p.menu_text, Align::Left);
+            }
+            self.paint_hud(s, &mut ui, l.hud);
+            if let Some(k) = l.keys {
+                self.paint_keys(s, k);
+            }
+            panels::paint_inspector(self, s, &mut ui, l.inspector);
+            if let Some(r) = l.engine_popover {
+                paint_engine_popover(s, &mut ui, r);
+            }
+            if let Some(r) = l.io_popover {
+                paint_io_popover(s, &mut ui, r);
+            }
+            if self.settings_open {
+                panels::paint_settings(self, s, &mut ui, full);
+            }
+            if let Some((title, body)) = self.alert.clone() {
+                let w = 420.0f32;
+                let lines = goodlookindri_shell::text::wrap(&body, 12.0, w - 32.0);
+                let h = 86.0 + lines.len() as f32 * 16.0;
+                let r = ((self.width - w) * 0.5, (self.height - h) * 0.5, w, h);
+                gfx::fill(s, full, alpha(C(0xff000000), 0.35));
+                gfx::fill_round(s, r, 6.0, C(0xff1b2125));
+                gfx::stroke_round(s, r, 6.0, C(0xff3a454c), 1.0);
+                gfx::text(s, (r.0 + 16.0, r.1 + 10.0, w - 32.0, 20.0), &title, 13.0, C(0xffffffff), Align::Left);
+                for (i, line) in lines.iter().enumerate() {
+                    gfx::text(s, (r.0 + 16.0, r.1 + 38.0 + i as f32 * 16.0, w - 32.0, 16.0), line, 12.0, C(0xffd0d6da), Align::Left);
+                }
+                ui.button(s, (r.0 + w - 86.0, r.1 + h - 34.0, 70.0, 24.0), "OK", true, B_ALERT_OK, "");
+            }
+            if let Some(m) = &self.menu {
+                m.paint(s);
+            }
         }
-        if let Some(m) = &self.menu {
-            m.paint(s);
-        }
-        self.regions = ui.regions;
+        ui.regions
     }
 
     /// One 42-point row: title, version, track colour and instance left; Undo | Redo, A | B, Preset,
@@ -398,7 +501,7 @@ fn segmented(s: &mut Scene, ui: &mut Ui, r: R, keys: &[(&str, bool, bool, i32, &
 fn rail(s: &mut Scene, ui: &mut Ui, r: R, title: &str, foot: f32, clear: i32, tip: &str) -> (R, R) {
     let p = ui.p;
     gfx::fill_round(s, r, 4.0, p.surface_alt);
-    gfx::stroke_round(s, r, 4.0, p.border_subtle, 1.0);
+    gfx::stroke_ring(s, r, 4.0, p.border_subtle, 1.0);
     let mut b = r;
     let head = take_top(&mut b, 16.0);
     gfx::text(s, head, title, 8.5, p.text_dim, Align::Centre);
@@ -548,5 +651,51 @@ pub fn note_frequency(n: i32) -> f32 {
 impl Ui<'_> {
     pub fn add_button_region(&mut self, rect: R, id: i32, tip: &str) {
         self.regions.push(super::widgets::Region { rect, hit: Hit::Button(id), enabled: true, tip: tip.to_string() });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openplugin::dri::goodlookindri::scene::Cmd;
+
+    #[test]
+    fn ellipse_band_keeps_only_the_circle_intersection_in_the_band() {
+        let mut s = Scene::new();
+        ellipse_band(&mut s, 750.0, 430.0, 500.0, 42.0, 46.0, C(0xff000000));
+        let pts = s
+            .cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::FillPoly { pts, .. } => Some(pts),
+                _ => None,
+            })
+            .expect("band polygon");
+        assert!(pts.iter().all(|p| p.y >= 42.0 - 1e-4 && p.y <= 46.0 + 1e-4));
+        for p in pts {
+            let dx = p.x - 750.0;
+            let dy = p.y - 430.0;
+            assert!((dx * dx + dy * dy).sqrt() <= 500.0 + 1e-2, "{p:?} outside circle");
+        }
+        // The widest row is near y = 46, where the chord half-width is sqrt(500^2 - 384^2).
+        let widest = pts.iter().map(|p| (p.x - 750.0).abs()).fold(0.0f32, f32::max);
+        let expected = (500.0f32 * 500.0 - 384.0f32 * 384.0).sqrt();
+        assert!((widest - expected).abs() < 1.0, "half width {widest}, expected {expected}");
+    }
+
+    #[test]
+    fn chassis_rect_matches_the_full_window_gradient_edges() {
+        let (top, bottom) = (C(0xff161b21), C(0xff0e1217));
+        let mut s = Scene::new();
+        chassis_rect(&mut s, 0.0, 100.0, 50.0, 200.0, top, bottom, 860.0);
+        match &s.cmds[0] {
+            Cmd::FillRect { rect, top: ct, bottom: cb, vertical } => {
+                assert!(*vertical);
+                assert_eq!((rect.y, rect.h), (100.0, 200.0));
+                assert_eq!(*ct, theme::lerp(top, bottom, 100.0 / 860.0));
+                assert_eq!(*cb, theme::lerp(top, bottom, 300.0 / 860.0));
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
     }
 }

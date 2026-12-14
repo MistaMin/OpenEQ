@@ -1,99 +1,155 @@
+//! Headless editor frame time.
+//!
+//! `cargo run --release --example ui_perf -- 8`
+//!
+//! The number is how many live frames to time (default 8) after a short warmup.
+//! A live frame is one host tick of a 1500×860 editor with five audible bands while
+//! audio is running: `tick`, then `damage`, then `render` when anything changed.
+//! Prints the median of those ticks, the median of the ticks that actually painted,
+//! and the median of a following idle run with silence.
+
+use openeq::params::{band as bk, bp};
 use openeq::OpenEQ;
-use openeq::editor::OpenEqEditor;
-use openeq::params::{band as bk, bp, g};
 use openplugin::core::{Editor, EditorHost, Plugin};
+use std::hint::black_box;
 use std::time::Instant;
 
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    if v.is_empty() {
+        return 0.0;
+    }
+    let mid = v.len() / 2;
+    if v.len() % 2 == 0 { (v[mid - 1] + v[mid]) * 0.5 } else { v[mid] }
+}
+
+fn noise(seed: &mut u32, n: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut l = vec![0.0f32; n];
+    let mut r = vec![0.0f32; n];
+    for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+        *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *a = ((*seed >> 8) as f32 / 16777216.0 - 0.5) * 0.4;
+        *b = *a;
+    }
+    (l, r)
+}
+
+/// One host frame. Returns (milliseconds, painted).
+fn host_frame(ed: &mut dyn Editor, dt: f32) -> (f64, bool) {
+    let t = Instant::now();
+    ed.tick(dt);
+    let paint = match ed.damage() {
+        Some(rects) if rects.is_empty() => false,
+        _ => {
+            let frame = ed.render(1.0);
+            black_box(frame.pixels.len());
+            black_box(frame.pixels.first().copied());
+            true
+        }
+    };
+    (t.elapsed().as_secs_f64() * 1000.0, paint)
+}
+
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let frames = args
-        .next()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(12)
-        .max(1);
-    let scale = args
-        .next()
-        .and_then(|v| v.parse::<f32>().ok())
-        .unwrap_or(1.0);
+    let frames: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(8).max(1);
     let mut plugin = OpenEQ::default();
-    for (b, (ty, hz, db)) in [
-        (1.0, 80.0, 2.0),
-        (0.0, 250.0, -2.5),
-        (0.0, 1000.0, 3.5),
-        (0.0, 3500.0, -1.5),
-        (2.0, 10000.0, 2.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (k, v) in [
-            (bk::TYPE, ty),
-            (bk::FREQ, hz),
-            (bk::GAIN, db),
-            (bk::ACTIVE, 1.0),
-            (bk::SHOWN, 1.0),
-        ] {
-            plugin.set_param_index(bp(b, k), v);
-        }
+    plugin.prepare(48_000.0, 512, 2);
+    // Five audible bells spread across the band, so the curve and the spectrum are both live.
+    for (i, freq, gain) in [(0usize, 80.0, 4.0), (1, 250.0, -3.0), (2, 1000.0, 3.0), (3, 3200.0, -2.5), (4, 8000.0, 2.0)] {
+        plugin.set_param_index(bp(i, bk::ACTIVE), 1.0);
+        plugin.set_param_index(bp(i, bk::SHOWN), 1.0);
+        plugin.set_param_index(bp(i, bk::TYPE), 0.0);
+        plugin.set_param_index(bp(i, bk::FREQ), freq);
+        plugin.set_param_index(bp(i, bk::GAIN), gain);
     }
-    for (i, v) in [
-        (bp(1, bk::DYN_ON), 1.0),
-        (bp(1, bk::DYN_ABOVE_ON), 1.0),
-        (bp(2, bk::SPLIT_ON), 1.0),
-        (bp(2, bk::SPLIT_TRANS), 4.0),
-        (bp(2, bk::SPLIT_TAIL), -2.0),
-        (g::SPECTRAL_AMOUNT, 0.45),
-    ] {
-        plugin.set_param_index(i, v);
-    }
-    plugin.prepare(48000.0, 512, 2);
-    let mut seed = 0x2545_f491u32;
-    for block in 0..60 {
-        let mut ch = [vec![0.0f32; 512], vec![0.0f32; 512]];
-        for i in 0..512 {
-            let t = (block * 512 + i) as f32 / 48000.0 * std::f32::consts::TAU;
-            let tone = 0.22 * (t * 110.0).sin()
-                + 0.16 * (t * 440.0).sin()
-                + 0.12 * (t * 1000.0).sin()
-                + 0.08 * (t * 3200.0).sin()
-                + 0.05 * (t * 8000.0).sin();
-            for (c, out) in ch.iter_mut().enumerate() {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                out[i] = tone * (1.0 - 0.1 * c as f32)
-                    + 0.06 * ((seed >> 8) as f32 / 16_777_216.0 - 0.5);
-            }
-        }
-        let mut io: Vec<&mut [f32]> = ch.iter_mut().map(|c| c.as_mut_slice()).collect();
+    let mut seed = 1u32;
+    for _ in 0..40 {
+        let (mut l, mut r) = noise(&mut seed, 512);
+        let mut io: [&mut [f32]; 2] = [&mut l, &mut r];
         plugin.process(&mut io, 512);
     }
-
-    let mut ed = OpenEqEditor::new(EditorHost::detached());
+    let mut ed = openeq::make_editor(EditorHost::detached()).expect("editor");
     ed.bind(plugin.editor_state());
     ed.resize(1500, 860);
+    let (w, h) = ed.size();
+
+    let dt = 1.0 / 60.0;
     for _ in 0..3 {
-        ed.tick(1.0 / 60.0);
-        std::hint::black_box(ed.render(scale));
+        let (mut l, mut r) = noise(&mut seed, 512);
+        let mut io: [&mut [f32]; 2] = [&mut l, &mut r];
+        plugin.process(&mut io, 512);
+        host_frame(ed.as_mut(), dt);
     }
-    let mut samples = Vec::with_capacity(frames);
-    let mut checksum = 0u64;
+
+    let mut live = Vec::with_capacity(frames);
+    let mut painted_ms = Vec::new();
     for _ in 0..frames {
-        ed.tick(1.0 / 60.0);
-        let start = Instant::now();
-        let frame = ed.render(scale);
-        samples.push(start.elapsed().as_secs_f64() * 1000.0);
-        checksum = checksum.wrapping_add(
-            frame
-                .pixels
-                .iter()
-                .fold(0u64, |sum, &p| sum.wrapping_add(p as u64)),
-        );
+        let (mut l, mut r) = noise(&mut seed, 512);
+        let mut io: [&mut [f32]; 2] = [&mut l, &mut r];
+        plugin.process(&mut io, 512);
+        let (ms, painted) = host_frame(ed.as_mut(), dt);
+        if painted {
+            painted_ms.push(ms);
+        }
+        live.push(ms);
     }
-    samples.sort_by(f64::total_cmp);
-    let median = samples[samples.len() / 2];
+
+    // Silence: the picture should settle, and later ticks should not repaint.
+    for _ in 0..8 {
+        let mut l = vec![0.0f32; 512];
+        let mut r = vec![0.0f32; 512];
+        let mut io: [&mut [f32]; 2] = [&mut l, &mut r];
+        plugin.process(&mut io, 512);
+        host_frame(ed.as_mut(), dt);
+    }
+    let mut idle = Vec::with_capacity(frames);
+    let mut idle_painted = 0usize;
+    for _ in 0..frames {
+        let (ms, painted) = host_frame(ed.as_mut(), dt);
+        if painted {
+            idle_painted += 1;
+        }
+        idle.push(ms);
+    }
+
+    let mut settle_frames = 0usize;
+    loop {
+        let (_ms, painted) = host_frame(ed.as_mut(), dt);
+        settle_frames += 1;
+        if !painted || settle_frames >= 240 {
+            break;
+        }
+    }
+    let mut settled = Vec::with_capacity(frames);
+    let mut settled_painted = 0usize;
+    for _ in 0..frames {
+        let (ms, painted) = host_frame(ed.as_mut(), dt);
+        if painted {
+            settled_painted += 1;
+        }
+        settled.push(ms);
+    }
+
+    // Steady live cost, after the curve has finished easing. Does not affect the numbers above.
+    let mut steady = Vec::with_capacity(frames);
+    let mut steady_painted = 0usize;
+    for _ in 0..frames {
+        let (mut l, mut r) = noise(&mut seed, 512);
+        let mut io: [&mut [f32]; 2] = [&mut l, &mut r];
+        plugin.process(&mut io, 512);
+        let (ms, painted) = host_frame(ed.as_mut(), dt);
+        if painted {
+            steady_painted += 1;
+        }
+        steady.push(ms);
+    }
+    let live_med = median(&mut live);
+    let paint_med = median(&mut painted_ms);
+    let idle_med = median(&mut idle);
+    let settled_med = median(&mut settled);
+    let steady_med = median(&mut steady);
     println!(
-        "frames={frames} scale={scale} median_ms={median:.3} fps={:.1} min_ms={:.3} max_ms={:.3} checksum={checksum}",
-        1000.0 / median,
-        samples[0],
-        samples[samples.len() - 1]
+        "{w}x{h} live five-band frames={frames} median_ms={live_med:.3} painted_frames={} painted_median_ms={paint_med:.3} idle_median_ms={idle_med:.3} idle_painted={idle_painted} settle_frames={settle_frames} settled_idle_median_ms={settled_med:.3} settled_idle_painted={settled_painted} steady_live_median_ms={steady_med:.3} steady_live_painted={steady_painted}",
+        painted_ms.len()
     );
 }

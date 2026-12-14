@@ -3,6 +3,7 @@
 //! Process-wide, like the JUCE build's: every window draws with the current palette.
 
 use openplugin::dri::goodlookindri::color::Color as C;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 pub const fn c(argb: u32) -> C {
@@ -350,6 +351,11 @@ fn high_contrast() -> Palette {
 }
 
 static CURRENT: RwLock<Palette> = RwLock::new(GRAPHITE);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
 
 pub fn get() -> Palette {
     *CURRENT.read().unwrap_or_else(|e| e.into_inner())
@@ -363,6 +369,7 @@ pub fn apply(index: i32) {
         _ => GRAPHITE,
     };
     *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = p;
+    GENERATION.fetch_add(1, Ordering::Release);
 }
 
 /// The theme the settings name, with the custom theme file over it when one is set.
@@ -469,6 +476,7 @@ pub fn load_file(path: &std::path::Path) -> bool {
     }
     if applied > 0 {
         *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = p;
+        GENERATION.fetch_add(1, Ordering::Release);
     }
     applied > 0
 }
