@@ -10,6 +10,7 @@ use crate::dsp::resonance::DISPLAY_BANDS;
 use crate::shared::Shared;
 use openplugin::dri::goodlookindri::color::Color as C;
 use openplugin::dri::goodlookindri::scene::{Point, Scene};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 const MIN_FREQ: f32 = 20.0;
@@ -86,6 +87,28 @@ impl Default for Cache {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PathGeomKey {
+    resolution: i32,
+    sr_bits: u64,
+    tilt_bits: u32,
+    centre_bits: u32,
+    range_bits: u32,
+    r_bits: (u32, u32, u32, u32),
+}
+
+#[derive(Clone, Copy)]
+struct PathGeomPoint {
+    bin: u16,
+    x: f32,
+    tilt: f32,
+}
+
+struct PathGeom {
+    key: PathGeomKey,
+    points: Vec<PathGeomPoint>,
+}
+
 pub struct Analyzer {
     fft: Fft,
     window: Vec<f32>,
@@ -109,6 +132,7 @@ pub struct Analyzer {
     terrain: Vec<f32>,
     terrain_write: usize,
     terrain_tick: i64,
+    path_geom: RefCell<Option<PathGeom>>,
 }
 
 impl Default for Analyzer {
@@ -139,6 +163,7 @@ impl Default for Analyzer {
             terrain: vec![0.0; TERRAIN_COLUMNS * SPECTRO_ROWS],
             terrain_write: 0,
             terrain_tick: 0,
+            path_geom: RefCell::new(None),
         }
     }
 }
@@ -213,26 +238,31 @@ impl Analyzer {
     /// One timer tick. Returns whether the picture moved.
     pub fn tick(&mut self, sh: &Shared, source: i32, sample_rate: f32, tilt: f32, centre: f32) -> bool {
         if self.frozen {
-            return source >= 3;
+            return false;
         }
         let amount = speed_blend();
         let mut fresh = vec![0.0f32; HALF];
         let blend = |shown: &mut Vec<f32>, fresh: &[f32]| {
+            let mut moved = false;
             for (s, f) in shown.iter_mut().zip(fresh) {
-                *s += amount * (f - *s);
+                let n = *s + amount * (f - *s);
+                moved |= n.to_bits() != s.to_bits();
+                *s = n;
             }
+            moved
         };
+        let mut moved = false;
         self.compute(&sh.pre_l, &sh.pre_r, 0, &mut fresh);
-        blend(&mut self.pre, &fresh);
+        moved |= blend(&mut self.pre, &fresh);
         self.compute(&sh.post_l, &sh.post_r, 1, &mut fresh);
-        blend(&mut self.post, &fresh);
+        moved |= blend(&mut self.post, &fresh);
         self.compute(&sh.side_l, &sh.side_r, 2, &mut fresh);
-        blend(&mut self.side, &fresh);
+        moved |= blend(&mut self.side, &fresh);
         if sh.split_spectrum_active.load(Ordering::Relaxed) {
             self.compute(&sh.split_trans_l, &sh.split_trans_r, 3, &mut fresh);
-            blend(&mut self.trans, &fresh);
+            moved |= blend(&mut self.trans, &fresh);
             self.compute(&sh.split_tonal_l, &sh.split_tonal_r, 4, &mut fresh);
-            blend(&mut self.tonal, &fresh);
+            moved |= blend(&mut self.tonal, &fresh);
         }
         let sr = if sample_rate > 0.0 { sample_rate } else { 44100.0 };
         let bin_hz = sr / SIZE as f32;
@@ -273,7 +303,9 @@ impl Analyzer {
             self.terrain_tick += 1;
             self.spectro_count = (self.spectro_count + 1).min(SPECTRO_ROWS);
         }
-        true
+        // A scrolling waterfall or spectrogram changes every tick. A line plot changes only
+        // when a displayed bin's bits change, so a settled trace does not ask for a repaint.
+        if source >= 3 { true } else { moved }
     }
 
     /// Frequency of the held local maximum closest to `hz`, or `hz` when the trace is quiet.
@@ -318,22 +350,49 @@ impl Analyzer {
 
     fn path(&self, mags: &[f32], r: R, sample_rate: f32, tilt: f32, centre: f32) -> Vec<Point> {
         let sr = if sample_rate > 0.0 { sample_rate as f64 } else { 44100.0 };
-        let stride = 1usize << RESOLUTION.load(Ordering::Relaxed);
-        let mut pts = Vec::new();
-        let mut i = 1;
-        while i < HALF {
+        let resolution = RESOLUTION.load(Ordering::Relaxed);
+        let stride = 1usize << resolution;
+        let range = display_settings().range_db;
+        let key = PathGeomKey {
+            resolution,
+            sr_bits: sr.to_bits(),
+            tilt_bits: tilt.to_bits(),
+            centre_bits: centre.to_bits(),
+            range_bits: range.to_bits(),
+            r_bits: (r.0.to_bits(), r.1.to_bits(), r.2.to_bits(), r.3.to_bits()),
+        };
+        let mut cache = self.path_geom.borrow_mut();
+        if cache.as_ref().is_none_or(|g| g.key != key) {
+            let (lo, hi) = (MIN_FREQ.log10(), MAX_FREQ.log10());
+            let pivot = centre.max(1.0);
+            let mut points = Vec::new();
+            let mut i = 1;
+            while i < HALF {
+                let f = ((i as f64 + 0.5 * (stride - 1) as f64) * sr / SIZE as f64) as f32;
+                if (MIN_FREQ..=MAX_FREQ).contains(&f) {
+                    let x = r.0 + r.2 * (f.clamp(MIN_FREQ, MAX_FREQ).log10() - lo) / (hi - lo);
+                    let tilt_term = tilt * (f.max(1.0) / pivot).log2();
+                    points.push(PathGeomPoint { bin: i as u16, x, tilt: tilt_term });
+                }
+                i += stride;
+            }
+            *cache = Some(PathGeom { key, points });
+        }
+        let geom = cache.as_ref().unwrap();
+        let bottom = -range;
+        let mut pts = Vec::with_capacity(geom.points.len());
+        for gp in &geom.points {
+            let i = gp.bin as usize;
             let mut peak = mags[i];
             for k in 1..stride {
                 if i + k < HALF {
                     peak = peak.max(mags[i + k]);
                 }
             }
-            let f = ((i as f64 + 0.5 * (stride - 1) as f64) * sr / SIZE as f64) as f32;
-            if (MIN_FREQ..=MAX_FREQ).contains(&f) {
-                let shown = apply_display_tilt(peak, f, tilt, centre);
-                pts.push(Point::new(r.0 + frequency_to_x(f, r.2), r.1 + db_to_y(shown, r.3)));
-            }
-            i += stride;
+            let shown = peak + gp.tilt;
+            let c = shown.clamp(bottom, MAX_DB);
+            let y = r.1 + r.3 * (1.0 - (c - bottom) / (MAX_DB - bottom));
+            pts.push(Point::new(gp.x, y));
         }
         pts
     }
@@ -409,7 +468,7 @@ impl Analyzer {
             }
             cut.push(Point::new(r.0 + r.2, top));
             let col = c(0xffb58cff);
-            s.fill_poly(cut.clone(), alpha(col, 0.10), alpha(col, 0.55));
+            gfx::fill_polygon(s, &cut, alpha(col, 0.10), alpha(col, 0.55));
             // Only the hanging edge: the top of the curtain is the top of the plot.
             gfx::polyline(s, &cut[1..cut.len() - 1], alpha(col, 0.9), 1.2);
             if deepest > 0.2 {

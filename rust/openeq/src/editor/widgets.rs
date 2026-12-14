@@ -122,15 +122,14 @@ pub struct Region {
 
 const WHITE: C = C(0xffffffff);
 
-/// Points on a circle from angle `a0` to `a1` (radians, clockwise from 12 o'clock).
-fn arc(cx: f32, cy: f32, r: f32, a0: f32, a1: f32) -> Vec<Point> {
+/// Points on a circle from angle `a0` to `a1` (radians, clockwise from 12 o'clock), into `out`.
+fn arc_into(cx: f32, cy: f32, r: f32, a0: f32, a1: f32, out: &mut Vec<Point>) {
     let n = (((a1 - a0).abs() / 0.12).ceil() as usize).max(2);
-    (0..=n)
-        .map(|k| {
-            let a = a0 + (a1 - a0) * k as f32 / n as f32;
-            Point::new(cx + a.sin() * r, cy - a.cos() * r)
-        })
-        .collect()
+    out.clear();
+    for k in 0..=n {
+        let a = a0 + (a1 - a0) * k as f32 / n as f32;
+        out.push(Point::new(cx + a.sin() * r, cy - a.cos() * r));
+    }
 }
 
 /// What a frame needs to draw controls: the palette, the parameter values and the pointer.
@@ -140,11 +139,12 @@ pub struct Ui<'a> {
     pub regions: Vec<Region>,
     pub hover: Option<(f32, f32)>,
     pub pressed: Option<Hit>,
+    arc: Vec<Point>,
 }
 
 impl<'a> Ui<'a> {
     pub fn new(values: &'a [f32], hover: Option<(f32, f32)>, pressed: Option<Hit>) -> Self {
-        Self { p: theme::get(), values, regions: Vec::new(), hover, pressed }
+        Self { p: theme::get(), values, regions: Vec::new(), hover, pressed, arc: Vec::with_capacity(48) }
     }
 
     fn hot(&self, r: R) -> bool {
@@ -215,15 +215,15 @@ impl<'a> Ui<'a> {
             let ring_w = (r * 0.16).clamp(2.5, 5.0);
             let ring_r = r - ring_w * 0.5 - 1.0;
             // The track is a well with a hairline edge; the value arc fills it.
-            let track = arc(cx, cy, ring_r, start, end);
-            gfx::polyline(s, &track, self.p.border_subtle, ring_w + 2.0);
-            gfx::polyline(s, &track, self.p.well_fill, ring_w);
+            arc_into(cx, cy, ring_r, start, end, &mut self.arc);
+            gfx::polyline(s, &self.arc, self.p.border_subtle, ring_w + 2.0);
+            gfx::polyline(s, &self.arc, self.p.well_fill, ring_w);
             if (angle - origin).abs() > 0.01 {
-                let value = arc(cx, cy, ring_r, origin.min(angle), origin.max(angle));
+                arc_into(cx, cy, ring_r, origin.min(angle), origin.max(angle), &mut self.arc);
                 if enabled && !self.p.light {
-                    gfx::polyline(s, &value, alpha(acc, if hot { 0.22 } else { 0.12 }), ring_w + 4.0);
+                    gfx::polyline(s, &self.arc, alpha(acc, if hot { 0.22 } else { 0.12 }), ring_w + 4.0);
                 }
-                gfx::polyline(s, &value, acc, ring_w);
+                gfx::polyline(s, &self.arc, acc, ring_w);
             }
             if bipolar {
                 let (inner, outer) = (ring_r - ring_w * 0.5 - 1.0, ring_r + ring_w * 0.5 + 2.0);
@@ -435,6 +435,17 @@ impl Meter {
         before != (self.peak, self.rms, self.held)
     }
 
+    /// What `paint` uses for the bars and the hold line. Levels below the scale clamp to one value,
+    /// so two meters with the same key draw the same pixels.
+    pub fn display_key(&self) -> [u32; 6] {
+        let bar = |g: f32| g2db(g, -60.0).to_bits();
+        let hold = |g: f32| {
+            let h = g2db(g, -60.0);
+            if h > -59.5 { h.to_bits() } else { 0 }
+        };
+        [bar(self.peak[0]), bar(self.peak[1]), bar(self.rms[0]), bar(self.rms[1]), hold(self.held[0]), hold(self.held[1])]
+    }
+
     pub fn readout_area(b: R) -> R {
         (b.0, b.1, b.2, 16.0)
     }
@@ -461,7 +472,7 @@ impl Meter {
         let x0 = if slim { mb.0 + ((mb.2 - 2.0 * bar_w - 2.0) * 0.5).round() } else { mb.0 + 1.0 };
         for ch in 0..2 {
             let bar = (x0 + (bar_w + 2.0) * ch as f32, mb.1, bar_w, mb.3);
-            gfx::plate(s, bar, 2.0, p.readout_fill, p.readout_edge, 1.0);
+            gfx::plate_ring(s, bar, 2.0, p.readout_fill, p.readout_edge, 1.0);
             s.clip_round(gfx::rect(gfx::reduced(bar, 1.0, 1.0)), 1.0);
             let y_pk = db_to_y(g2db(self.peak[ch], -60.0));
             let y_rms = db_to_y(g2db(self.rms[ch], -60.0));
@@ -624,4 +635,18 @@ mod tests {
         assert_eq!(texts(41.0), 1);
         assert_eq!(texts(44.0), 9);
     }
+    #[test]
+    fn knob_arc_scratch_reuses_its_buffer() {
+        let v = defaults();
+        let mut ui = Ui::new(&v, None, None);
+        let cell = (10.0, 20.0, 88.0, 112.0);
+        let mut s = Scene::new();
+        ui.knob(&mut s, cell, bp(0, bk::FREQ), "FREQ", Kind::Frequency, WHITE, true, "tip");
+        let (ptr, cap) = (ui.arc.as_ptr(), ui.arc.capacity());
+        let mut s2 = Scene::new();
+        ui.knob(&mut s2, cell, bp(0, bk::GAIN), "GAIN", Kind::Gain, WHITE, true, "tip");
+        assert_eq!((ui.arc.as_ptr(), ui.arc.capacity()), (ptr, cap));
+        assert_eq!(ui.regions.len(), 2);
+    }
+
 }

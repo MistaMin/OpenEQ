@@ -55,6 +55,19 @@ fn clip_regions(ui: &mut Ui, from: usize, clip: R) {
     }));
 }
 
+/// Fold a translucent black drop shadow into a translucent surface colour: one blend of
+/// `fill` over `shadow_alpha` black equals one blend of this colour. Keeps the shadow's visible
+/// offset band separate while removing the full-area shadow pass under the panel.
+fn shadowed_fill(fill: C, shadow_alpha: f32) -> C {
+    let b = alpha(C(0xff000000), shadow_alpha).alpha_f();
+    let a = fill.alpha_f();
+    let a2 = 1.0 - (1.0 - b) * (1.0 - a);
+    let ab = (a2 * 255.0).round().clamp(0.0, 255.0) as u32;
+    let aq = (ab as f32 / 255.0).max(1.0e-3);
+    let ch = |v: u8| ((v as f32) * a / aq).round().clamp(0.0, 255.0) as u32;
+    C((ab << 24) | (ch(fill.r()) << 16) | (ch(fill.g()) << 8) | ch(fill.b()))
+}
+
 pub fn paint_inspector(ed: &mut OpenEqEditor, s: &mut Scene, ui: &mut Ui, r: R) {
     // The dock's first region, under all its others: a click on its padding never reaches the graph.
     ui.add_button_region(r, B_INSPECTOR_BG, "");
@@ -64,9 +77,12 @@ pub fn paint_inspector(ed: &mut OpenEqEditor, s: &mut Scene, ui: &mut Ui, r: R) 
     let accent = if split_on { ui.p.split_trans } else if dyn_on { ui.p.accent_primary } else { ui.p.stereo };
     let open = ed.inspector_open;
     let lit = open || hovered(ui, r);
-    gfx::fill_round(s, (r.0, r.1 + 3.0, r.2, r.3), 8.0, alpha(C(0xff000000), if open { 0.55 } else { 0.35 }));
-    gfx::fill_round(s, r, 7.0, ui.p.popover_bg);
-    gfx::stroke_round(s, r, 7.0, if lit { alpha(accent, 0.75) } else { ui.p.border_strong }, if lit { 1.2 } else { 1.0 });
+    let shadow_a = if open { 0.55 } else { 0.35 };
+    // The shadow sits 3px lower than the panel, so only its bottom band (and rounded bottom corners)
+    // shows outside it; the part under the panel is folded into the panel's own fill.
+    gfx::fill_round(s, (r.0, r.1 + r.3 - 24.0, r.2, 27.0), 8.0, alpha(C(0xff000000), shadow_a));
+    gfx::fill_round(s, r, 7.0, shadowed_fill(ui.p.popover_bg, shadow_a));
+    gfx::stroke_ring(s, r, 7.0, if lit { alpha(accent, 0.75) } else { ui.p.border_strong }, if lit { 1.2 } else { 1.0 });
     if !open {
         paint_header(ed, s, ui, r, accent, lit);
         return;
@@ -771,4 +787,21 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn shadowed_fill_matches_the_two_stage_shadow_blend() {
+        for (fill, sa) in [(C(0xf513181e), 0.55), (C(0xf513181e), 0.35), (C(0xf8ffffff), 0.55)] {
+            let folded = shadowed_fill(fill, sa);
+            let b = alpha(C(0xff000000), sa).alpha_f();
+            let fa = fill.alpha_f();
+            let na = folded.alpha_f();
+            let blend = |d: u32, s: u32, a: f32| (d as f32 + (s as f32 - d as f32) * a).round().clamp(0.0, 255.0) as u32;
+            for d in 0..=255u32 {
+                let s1 = blend(d, 0, b);
+                let out = blend(s1, fill.r() as u32, fa);
+                let short = blend(d, folded.r() as u32, na);
+                assert!((out as i32 - short as i32).abs() <= 1, "d={d} fill={fill:?} sa={sa}: {out} vs {short}");
+            }
+        }
+    }
+
 }

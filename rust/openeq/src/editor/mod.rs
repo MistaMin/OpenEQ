@@ -7,6 +7,7 @@ mod actions;
 mod fmt;
 mod gfx;
 mod graph;
+mod path_raster;
 mod menu;
 mod panels;
 mod spectrum;
@@ -20,8 +21,9 @@ use crate::registry;
 use crate::settings;
 use crate::shared::Shared;
 use gfx::R;
-use openplugin::core::editor::{DamageRect, FileDialog, Key, Modifiers, SizeRange, TextEdit, Tooltip};
+use openplugin::core::editor::{DamageRect, DamageTracker, FileDialog, Key, Modifiers, SizeRange, TextEdit, Tooltip};
 use openplugin::core::{Editor, EditorHost, EditorState, Frame};
+use openplugin::dri::goodlookindri::scene::Scene;
 use openplugin::dri::SceneCanvas;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -143,11 +145,23 @@ pub struct OpenEqEditor {
     text_for: Option<TextFor>,
     file_request: Option<FileDialog>,
     pending_events: Vec<graph::Event>,
-    damage_all: bool,
+    /// Logical rectangles that still need painting. `None` from `pending` means the whole window.
+    dirty: DamageTracker,
+    /// Bumped when the cached chassis must be redrawn.
+    static_gen: u64,
+    /// `(static_gen, width bits, height bits, scale bits)` of the last real paint.
+    painted_key: Option<(u64, u32, u32, u32)>,
+    static_regions: Vec<widgets::Region>,
+    last_graph_gen: u64,
+    last_dyn: [u32; NUM_BANDS],
+    last_in_peak: u32,
+    last_out_peak: u32,
+    last_clipped: bool,
     tick_count: u64,
     last_values_gen: u64,
     last_remote_gen: u64,
     last_registry_gen: u32,
+    last_theme_gen: u64,
     badge: (String, Option<u32>),
     mctx: actions::MenuCtx,
     settings_slider: Option<usize>,
@@ -206,11 +220,20 @@ impl OpenEqEditor {
             text_for: None,
             file_request: None,
             pending_events: Vec::new(),
-            damage_all: true,
+            dirty: DamageTracker::new(),
+            static_gen: 1,
+            painted_key: None,
+            static_regions: Vec::new(),
+            last_graph_gen: 0,
+            last_dyn: [0; NUM_BANDS],
+            last_in_peak: 0,
+            last_out_peak: 0,
+            last_clipped: false,
             tick_count: 0,
             last_values_gen: 0,
             last_remote_gen: 0,
             last_registry_gen: u32::MAX,
+            last_theme_gen: 0,
             badge: (String::new(), None),
             mctx: actions::MenuCtx::default(),
             settings_slider: None,
@@ -313,7 +336,7 @@ impl OpenEqEditor {
                 _ => self.own_host.set(index, value),
             }
         }
-        self.damage_all = true;
+        self.repaint_all();
     }
 
     /// A complete one-step write (begin, value, end), as a JUCE attachment wrote a click.
@@ -394,7 +417,7 @@ impl OpenEqEditor {
         self.last_values_gen = 0;
         self.analyzer = spectrum::Analyzer::default();
         self.graph.refresh(&self.values);
-        self.damage_all = true;
+        self.repaint_all();
     }
 
     fn select_band(&mut self, b: usize) {
@@ -404,13 +427,13 @@ impl OpenEqEditor {
                 sh.set_detector_audition(true, self.graph.selected as i32);
             }
         }
-        self.damage_all = true;
+        self.repaint_all();
     }
 
     fn set_tab(&mut self, t: Tab) {
         self.tab = t;
         self.inspector_open = true;
-        self.damage_all = true;
+        self.repaint_all();
     }
 
     fn logical(&self, x: f32, y: f32) -> (f32, f32) {
@@ -506,6 +529,47 @@ impl OpenEqEditor {
             }
         });
     }
+
+    fn repaint_all(&mut self) {
+        self.static_gen = self.static_gen.wrapping_add(1);
+        self.dirty.add_all();
+    }
+
+    fn mark_plot(&mut self) {
+        let l = self.layout();
+        self.dirty.add(DamageRect::from_tuple(l.plot).expanded(20.0));
+        self.dirty.add(DamageRect::from_tuple(l.inspector).expanded(8.0));
+        let gb = l.graph_bounds;
+        self.dirty.add(DamageRect::new(gb.0, gb.1, gb.2, 36.0));
+    }
+
+    fn mark_rail(&mut self, rail: R) {
+        // Two points covers the 1px stroke and its antialiasing, and stops short of the curve glow.
+        self.dirty.add(DamageRect::from_tuple(gfx::expanded(rail, 2.0)));
+    }
+
+    /// A damage rectangle covers the spectrum, the curves, or something drawn on top of them.
+    /// The plot's own damage is expanded for glow; this test uses the plot itself, so a meter
+    /// rail beside it does not rebuild the spectrum.
+    fn hits_plot(&self, rects: &[DamageRect]) -> bool {
+        let l = self.layout();
+        let gb = l.graph_bounds;
+        let mut hot = vec![
+            DamageRect::from_tuple(l.plot),
+            DamageRect::from_tuple(l.inspector),
+            DamageRect::new(gb.0, gb.1, gb.2, 36.0),
+        ];
+        if self.settings_open || self.alert.is_some() || self.menu.is_some() {
+            hot.push(DamageRect::new(0.0, 0.0, self.width, self.height));
+        }
+        if let Some(r) = l.engine_popover {
+            hot.push(DamageRect::from_tuple(r).expanded(8.0));
+        }
+        if let Some(r) = l.io_popover {
+            hot.push(DamageRect::from_tuple(r).expanded(8.0));
+        }
+        rects.iter().any(|r| hot.iter().any(|h| r.touches(h)))
+    }
 }
 
 impl Drop for OpenEqEditor {
@@ -537,7 +601,7 @@ impl Editor for OpenEqEditor {
         self.width = (width as f32 / self.gui_scale).max(400.0);
         self.height = (height as f32 / self.gui_scale).max(300.0);
         self.canvas.resize(self.width, self.height);
-        self.damage_all = true;
+        self.repaint_all();
     }
 
     fn bind(&mut self, state: Option<EditorState>) {
@@ -563,17 +627,24 @@ impl Editor for OpenEqEditor {
         }
         if self.values[index].to_bits() != plain.to_bits() {
             self.values[index] = plain;
-            self.damage_all = true;
+            self.repaint_all();
         }
     }
 
     fn tick(&mut self, _dt: f32) {
         self.tick_count += 1;
         let Some(sh) = self.ctl.clone() else { return };
+        let mut structural = false;
+        let theme_gen = theme::generation();
+        if theme_gen != self.last_theme_gen {
+            self.last_theme_gen = theme_gen;
+            structural = true;
+        }
         if self.editing_other() {
             let now = sh.all_values();
             if now != self.values {
                 self.values = now;
+                structural = true;
             }
         } else {
             // A state load (session, preset, A/B) shows up as a new generation of the shared values.
@@ -581,6 +652,7 @@ impl Editor for OpenEqEditor {
             if vg != self.last_values_gen {
                 self.last_values_gen = vg;
                 self.values = sh.all_values();
+                structural = true;
             }
             // Another window edited this instance through its mailbox: tell the host.
             let rg = sh.remote_generation.load(Ordering::Acquire);
@@ -591,6 +663,7 @@ impl Editor for OpenEqEditor {
                     if self.values[i].to_bits() != v.to_bits() {
                         self.own_host.set(i, *v);
                         self.values[i] = *v;
+                        structural = true;
                     }
                 }
             }
@@ -602,42 +675,119 @@ impl Editor for OpenEqEditor {
         self.analyzer.monitor_mode = sh.monitor_mode.load(Ordering::Relaxed);
         let rate = settings::analyzer_refresh_hz();
         let every = (60 / rate.max(15)).max(1) as u64;
+        let mut plot = self.graph.moving;
         if self.tick_count.is_multiple_of(every) || self.tick_count.is_multiple_of(2) {
-            self.analyzer.tick(&sh, source, sh.base_sample_rate.load(), sh.display_tilt.load(), settings::spectrum_centre_hz());
-        }
-        self.in_meter.update([sh.input_peak[0].load(), sh.input_peak[1].load()], [sh.input_rms[0].load(), sh.input_rms[1].load()]);
-        self.out_meter.update([sh.meter_peak[0].load(), sh.meter_peak[1].load()], [sh.meter_rms[0].load(), sh.meter_rms[1].load()]);
-        let (t, s, r) = (sh.split_transient_meter.load(), sh.split_tonal_meter.load(), sh.split_ratio_meter.load());
-        self.split_meter[0] += (t - self.split_meter[0]) * 0.35;
-        self.split_meter[1] += (s - self.split_meter[1]) * 0.35;
-        self.split_meter[2] += (r - self.split_meter[2]) * 0.25;
-        let other = sh.controller().other_slot_split();
-        sh.other_slot_split.store(other, Ordering::Relaxed);
-        if registry::generation() != self.last_registry_gen {
-            self.last_registry_gen = registry::generation();
-            self.refresh_badge();
+            plot |= self.analyzer.tick(&sh, source, sh.base_sample_rate.load(), sh.display_tilt.load(), settings::spectrum_centre_hz());
         }
         if sh.last_audio_ms.load(Ordering::Relaxed) == 0 || self.tick_count.is_multiple_of(15) {
             // No audio yet (or an idle host): the graph comes from the parameters.
             self.idle_graph();
         }
-        self.damage_all = true;
-    }
-
-    fn damage(&mut self) -> Option<Vec<DamageRect>> {
-        if self.damage_all {
-            let s = self.gui_scale;
-            Some(vec![DamageRect::new(0.0, 0.0, self.width * s, self.height * s)])
-        } else {
-            None
+        let graph_gen = sh.graph_generation.load(Ordering::Acquire);
+        if graph_gen != self.last_graph_gen {
+            self.last_graph_gen = graph_gen;
+            plot = true;
+        }
+        for i in 0..NUM_BANDS {
+            let bits = sh.dyn_gain_db[i].load().to_bits();
+            if bits != self.last_dyn[i] {
+                self.last_dyn[i] = bits;
+                plot = true;
+            }
+        }
+        let in_before = self.in_meter.display_key();
+        self.in_meter.update([sh.input_peak[0].load(), sh.input_peak[1].load()], [sh.input_rms[0].load(), sh.input_rms[1].load()]);
+        let in_peak = sh.input_max_peak.load().to_bits();
+        let in_dirty = in_before != self.in_meter.display_key() || in_peak != self.last_in_peak;
+        self.last_in_peak = in_peak;
+        let out_before = self.out_meter.display_key();
+        self.out_meter.update([sh.meter_peak[0].load(), sh.meter_peak[1].load()], [sh.meter_rms[0].load(), sh.meter_rms[1].load()]);
+        let out_peak = sh.meter_max_peak.load().to_bits();
+        let clipped = sh.meter_clipped.load(Ordering::Relaxed);
+        let out_dirty = out_before != self.out_meter.display_key() || out_peak != self.last_out_peak || clipped != self.last_clipped;
+        self.last_out_peak = out_peak;
+        self.last_clipped = clipped;
+        let (tr, tn, ra) = (sh.split_transient_meter.load(), sh.split_tonal_meter.load(), sh.split_ratio_meter.load());
+        let split_before = self.split_meter;
+        self.split_meter[0] += (tr - self.split_meter[0]) * 0.35;
+        self.split_meter[1] += (tn - self.split_meter[1]) * 0.35;
+        self.split_meter[2] += (ra - self.split_meter[2]) * 0.25;
+        if self.tab == Tab::Split && split_before.map(f32::to_bits) != self.split_meter.map(f32::to_bits) {
+            plot = true;
+        }
+        let other = sh.controller().other_slot_split();
+        sh.other_slot_split.store(other, Ordering::Relaxed);
+        if registry::generation() != self.last_registry_gen {
+            self.last_registry_gen = registry::generation();
+            self.refresh_badge();
+            structural = true;
+        }
+        if structural {
+            self.repaint_all();
+        }
+        if plot {
+            self.mark_plot();
+        }
+        if in_dirty || out_dirty {
+            let l = self.layout();
+            if in_dirty {
+                self.mark_rail(l.input_rail);
+            }
+            if out_dirty {
+                self.mark_rail(l.output_rail);
+            }
         }
     }
 
+    fn damage(&mut self) -> Option<Vec<DamageRect>> {
+        let s = self.gui_scale;
+        self.dirty.pending().map(|rs| rs.iter().map(|r| DamageRect::new(r.x * s, r.y * s, r.w * s, r.h * s)).collect())
+    }
+
     fn render(&mut self, scale: f32) -> Frame<'_> {
-        self.damage_all = false;
-        let mut scene = openplugin::dri::goodlookindri::scene::Scene::new();
-        self.paint(&mut scene);
-        self.canvas.frame(scale * self.gui_scale, |dl| dl.append(scene))
+        let scale = scale * self.gui_scale;
+        gfx::set_raster_scale(scale);
+        let pending = self.dirty.pending().map(|d| d.to_vec());
+        let key = (self.static_gen, self.width.to_bits(), self.height.to_bits(), scale.to_bits());
+        let skip = self.painted_key == Some(key) && pending.as_ref().is_some_and(|r| r.is_empty());
+        let frame = if skip {
+            self.dirty.clear();
+            if self.graph.moving {
+                self.mark_plot();
+            }
+            self.canvas.frame_damaged(scale, self.static_gen, |_| {}, |_| {}, Some(&[]))
+        } else {
+            let mut static_scene = Scene::new();
+            let mut dynamic_scene = Scene::new();
+            let plot_live = self.painted_key != Some(key) || pending.as_ref().is_none_or(|rs| self.hits_plot(rs));
+            let static_regions = self.paint_pass(&mut static_scene, true, false, false);
+            let dyn_regions = self.paint_pass(&mut dynamic_scene, false, true, plot_live);
+            if plot_live || pending.is_none() {
+                self.static_regions = static_regions;
+                let mut regions = self.static_regions.clone();
+                regions.extend(dyn_regions);
+                self.regions = regions;
+            } else {
+                self.static_regions = static_regions;
+            }
+            let damage = if pending.is_none() { None } else { pending.as_deref() };
+            let moving = self.graph.moving;
+            self.dirty.clear();
+            if moving {
+                self.mark_plot();
+            }
+            self.painted_key = Some(key);
+            path_raster::lift_solid_clips(&mut dynamic_scene, scale);
+            self.canvas.frame_damaged(
+                scale,
+                self.static_gen,
+                |dl| { dl.append(static_scene); },
+                |dl| { dl.append(dynamic_scene); },
+                damage,
+            )
+        };
+        gfx::set_raster_scale(0.0);
+        frame
     }
 
     fn modifiers_changed(&mut self, modifiers: Modifiers) {
@@ -659,14 +809,14 @@ impl Editor for OpenEqEditor {
         let (x, y) = self.logical(x, y);
         self.on_mouse_down(x, y, clicks, false);
         self.handle_events();
-        self.damage_all = true;
+        self.repaint_all();
     }
 
     fn right_mouse_down(&mut self, x: f32, y: f32) -> bool {
         let (x, y) = self.logical(x, y);
         self.on_mouse_down(x, y, 1, true);
         self.handle_events();
-        self.damage_all = true;
+        self.repaint_all();
         true
     }
 
@@ -674,20 +824,20 @@ impl Editor for OpenEqEditor {
         let (x, y) = self.logical(x, y);
         self.on_mouse_move(x, y);
         self.handle_events();
-        self.damage_all = true;
+        self.repaint_all();
     }
 
     fn mouse_up(&mut self, x: f32, y: f32) {
         let (x, y) = self.logical(x, y);
         self.on_mouse_up(x, y);
         self.handle_events();
-        self.damage_all = true;
+        self.repaint_all();
     }
 
     fn wheel(&mut self, x: f32, y: f32, dy: f32) {
         let (x, y) = self.logical(x, y);
         self.on_wheel(x, y, dy);
-        self.damage_all = true;
+        self.repaint_all();
     }
 
     fn take_text_edit(&mut self) -> Option<TextEdit> {
@@ -697,7 +847,7 @@ impl Editor for OpenEqEditor {
     fn text_edit_commit(&mut self, text: &str) -> bool {
         let purpose = self.text_for.take();
         self.on_text(purpose, text);
-        self.damage_all = true;
+        self.repaint_all();
         true
     }
 
@@ -714,7 +864,7 @@ impl Editor for OpenEqEditor {
         if let Some(p) = paths.and_then(|v| v.into_iter().next()) {
             self.on_file(tag, &p);
         }
-        self.damage_all = true;
+        self.repaint_all();
     }
 
     fn tooltips(&self) -> Vec<Tooltip> {
@@ -743,7 +893,7 @@ impl Editor for OpenEqEditor {
             }
             _ => return false,
         }
-        self.damage_all = true;
+        self.repaint_all();
         true
     }
 }

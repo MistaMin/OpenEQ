@@ -331,6 +331,55 @@ fn render_ui_snapshots() {
     theme::apply(0);
 }
 
+/// A settled editor matches a full repaint, and a clean tick keeps those pixels.
+#[test]
+fn settled_frame_matches_a_full_repaint() {
+    if in_child("settled_frame_matches_a_full_repaint") {
+        return;
+    }
+    let mut plugin = OpenEQ::default();
+    plugin.prepare(48_000.0, 512, 2);
+    let mut ed = OpenEqEditor::new(EditorHost::detached());
+    ed.bind(plugin.editor_state());
+    ed.resize(1500, 860);
+    for _ in 0..180 {
+        ed.tick(1.0 / 60.0);
+    }
+    let _ = ed.render(QUICK);
+    for _ in 0..40 {
+        ed.tick(1.0 / 60.0);
+        let _ = ed.render(QUICK);
+    }
+    let settled = {
+        let frame = ed.render(QUICK);
+        frame.pixels.to_vec()
+    };
+    ed.resize(1500, 860);
+    let full = ed.render(QUICK);
+    assert_eq!(full.pixels, settled.as_slice(), "a full repaint of a settled editor changed pixels");
+    ed.tick(1.0 / 60.0);
+    let clean = ed.damage().is_some_and(|r| r.is_empty());
+    if clean {
+        let idle = ed.render(QUICK);
+        assert_eq!(idle.pixels, settled.as_slice(), "a clean frame changed pixels");
+    }
+}
+
+/// A scale change invalidates the cached plate, so meter-only damage must still repaint the plot.
+#[test]
+fn scale_change_repaints_an_open_popover() {
+    if in_child("scale_change_repaints_an_open_popover") {
+        return;
+    }
+    let plugin = OpenEQ::default();
+    let mut ed = open(&plugin, 1500, 860);
+    click(&mut ed, B_ENGINE);
+    let got = ed.render(1.0).pixels.to_vec();
+    ed.resize(1500, 860);
+    let expected = ed.render(1.0);
+    assert_eq!(got.as_slice(), expected.pixels, "the scale change left the plot and popover blank");
+}
+
 #[test]
 fn png_encoder_writes_valid_files() {
     assert_eq!(crc32(b"IEND"), 0xae42_6082);
