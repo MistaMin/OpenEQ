@@ -795,4 +795,145 @@ mod tests {
             other => panic!("unexpected command {other:?}"),
         }
     }
+
+    /// Every page at each window size and theme, with five live bands: no text under 8 pt, none cut
+    /// by its clip, and no seen text on a ring or on another seen text. Text under a later opaque
+    /// panel is not seen. A Settings row past the sheet's scroll list is cut at its bottom edge by
+    /// design, so that edge is not checked.
+    #[test]
+    fn text_is_whole_apart_and_readable() {
+        use crate::editor::{DynView, Tab};
+        use crate::params::{band as bk, bp};
+        use goodlookindri_shell::text;
+        use openplugin::core::{Editor, EditorHost};
+        use openplugin::prelude::Plugin;
+        // Settings rows that open a file dialog end in "...", which is their label, not a cut.
+        const DIALOGS: [&str; 2] = ["Save current colours as a theme file...", "Load theme file (.opeq_theme)..."];
+        // Command index, box, text, size and the clip it is drawn in.
+        type Text = (usize, [f32; 4], String, f32, Option<[f32; 4]>);
+        type Page = fn(&mut OpenEqEditor);
+        let mut plugin = crate::OpenEQ::default();
+        plugin.prepare(48_000.0, 512, 2);
+        for (i, freq, gain) in [(0usize, 80.0, 4.0), (1, 250.0, -3.0), (2, 1000.0, 3.0), (3, 3200.0, -2.5), (4, 8000.0, 2.0)] {
+            plugin.set_param_index(bp(i, bk::ACTIVE), 1.0);
+            plugin.set_param_index(bp(i, bk::SHOWN), 1.0);
+            plugin.set_param_index(bp(i, bk::FREQ), freq);
+            plugin.set_param_index(bp(i, bk::GAIN), gain);
+        }
+        for block in 0..40 {
+            let mut l: Vec<f32> = (0..512)
+                .map(|i| {
+                    let t = (block * 512 + i) as f32;
+                    0.2 * (t * 0.05).sin() + 0.1 * (t * 0.31).sin()
+                })
+                .collect();
+            let mut r = l.clone();
+            let mut io: [&mut [f32]; 2] = [&mut l, &mut r];
+            plugin.process(&mut io, 512);
+        }
+        let pages: [(&str, Page); 10] = [
+            ("EQ", |_| {}),
+            ("DYN", |e| (e.tab, e.dyn_view) = (Tab::Dyn, DynView::Main)),
+            ("DETECTOR", |e| (e.tab, e.dyn_view) = (Tab::Dyn, DynView::Detector)),
+            ("SPLIT", |e| e.tab = Tab::Split),
+            ("SPEC", |e| e.tab = Tab::Spec),
+            ("LIST", |e| e.tab = Tab::List),
+            ("ENGINE", |e| e.engine_open = true),
+            ("I/O", |e| e.io_open = true),
+            ("SETTINGS", |e| e.settings_open = true),
+            ("KEYS", |e| (e.inspector_open, e.keys_visible) = (false, true)),
+        ];
+        let mut bad = Vec::new();
+        for (w, h) in [(1100.0, 640.0), (1500.0, 860.0), (1900.0, 1200.0)] {
+            let mut ed = OpenEqEditor::new(EditorHost::detached());
+            ed.bind(plugin.editor_state());
+            (ed.width, ed.height) = (w, h);
+            for idx in 0..3 {
+                theme::apply(idx);
+                for (name, page) in pages {
+                    (ed.tab, ed.dyn_view, ed.inspector_open, ed.keys_visible, ed.engine_open, ed.io_open, ed.settings_open) = (Tab::Eq, DynView::Main, true, false, false, false, false);
+                    page(&mut ed);
+                    for _ in 0..5 {
+                        ed.tick(1.0 / 30.0);
+                    }
+                    let mut s = Scene::new();
+                    ed.paint(&mut s);
+                    let key = format!("{name} {w}x{h} theme {idx}");
+                    let mut clips: Vec<[f32; 4]> = Vec::new();
+                    let mut texts: Vec<Text> = Vec::new();
+                    // Command index, centre, radius, half the stroke width and the sweep of every arc drawn.
+                    let mut rings: Vec<(usize, f32, f32, f32, f32, f32, f32)> = Vec::new();
+                    // Nearly opaque panels (the Settings scrim is 95%) by command index: what was drawn before one is hidden under it.
+                    let mut covers: Vec<(usize, [f32; 4])> = Vec::new();
+                    for (n, c) in s.cmds.iter().enumerate() {
+                        match c {
+                            Cmd::StrokeArc { center, radius, width, from, to, .. } => rings.push((n, center.x, center.y, *radius, width * 0.5, *from, *to)),
+                            Cmd::ClipRound { rect, .. } => clips.push([rect.x, rect.y, rect.x + rect.w, rect.y + rect.h]),
+                            Cmd::PopClip => {
+                                clips.pop();
+                            }
+                            Cmd::FillRect { rect, top, bottom, .. } | Cmd::FillRoundRect { rect, top, bottom, .. } if top.alpha_f() >= 0.9 && bottom.alpha_f() >= 0.9 => {
+                                covers.push((n, [rect.x, rect.y, rect.x + rect.w, rect.y + rect.h]));
+                            }
+                            Cmd::Text { at, text: t, size, center, .. } => {
+                                let tw = text::width(t, *size);
+                                let x0 = if *center { at.x - tw * 0.5 } else { at.x };
+                                let (y0, y1) = (at.y - size * 0.36, at.y + size * 0.36);
+                                let cl = clips.iter().fold(None::<[f32; 4]>, |a, k| Some(a.map_or(*k, |a| [a[0].max(k[0]), a[1].max(k[1]), a[2].min(k[2]), a[3].min(k[3])])));
+                                if let Some(cl) = cl {
+                                    let past_list = !ed.settings_open && y1 > cl[3] + 0.5;
+                                    if x0 < cl[0] - 0.5 || x0 + tw > cl[2] + 0.5 || y0 < cl[1] - 0.5 || past_list {
+                                        bad.push(format!("CLIPPED {key}: {t:?} size {size} at ({:.0},{:.0}) w {tw:.0} clip {cl:?}", at.x, at.y));
+                                    }
+                                }
+                                if *size < 8.0 {
+                                    bad.push(format!("SMALL {key}: {t:?} size {size}"));
+                                }
+                                if t.contains('…') || (t.contains("...") && !DIALOGS.contains(&t.as_str())) {
+                                    bad.push(format!("TRUNCATED {key}: {t:?} size {size} at ({:.0},{:.0})", at.x, at.y));
+                                }
+                                texts.push((n, [x0, y0, x0 + tw, y1], t.clone(), *size, cl));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let inside = |r: [f32; 4], p: (f32, f32)| p.0 >= r[0] && p.0 <= r[2] && p.1 >= r[1] && p.1 <= r[3];
+                    // A point of a text is seen unless its clip cuts it off or a later opaque panel covers it.
+                    let hidden = |n: usize, p: (f32, f32)| covers.iter().any(|&(k, r)| k > n && inside(r, p));
+                    let seen = |t: &Text, p: (f32, f32)| t.4.is_none_or(|c| inside(c, p)) && !hidden(t.0, p);
+                    let grid = |b: [f32; 4]| (0..=8).flat_map(move |i| (0..=4).map(move |j| (b[0] + (b[2] - b[0]) * i as f32 / 8.0, b[1] + (b[3] - b[1]) * j as f32 / 4.0)));
+                    // Text on a ring: a seen point of the text box within the stroke (plus 1 pt) and inside the sweep.
+                    let tau = std::f32::consts::TAU;
+                    for t in texts.iter().filter(|t| !t.2.trim().is_empty()) {
+                        // shortcut: arcs are not cut by their ClipRound, so a clipped-away arc can flag text, upgrade when a page clips an arc.
+                        let hit = rings.iter().any(|&(rn, cx, cy, r, hw, from, to)| {
+                            grid(t.1).any(|p| {
+                                let d = ((p.0 - cx).powi(2) + (p.1 - cy).powi(2)).sqrt();
+                                let a = (p.1 - cy).atan2(p.0 - cx);
+                                let (lo, hi) = (from.min(to), from.max(to));
+                                let swept = hi - lo >= tau - 1e-3 || (0..3).any(|k| {
+                                    let a = a + (k as f32 - 1.0) * tau;
+                                    a >= lo && a <= hi
+                                });
+                                seen(t, p) && !hidden(rn, p) && (d - r).abs() <= hw + 1.0 && swept
+                            })
+                        });
+                        if hit {
+                            bad.push(format!("ON RING {key}: {:?} size {} at ({:.0},{:.0})", t.2, t.3, t.1[0], t.1[1]));
+                        }
+                    }
+                    for (n, a) in texts.iter().enumerate() {
+                        for b in &texts[n + 1..] {
+                            let i = [a.1[0].max(b.1[0]), a.1[1].max(b.1[1]), a.1[2].min(b.1[2]), a.1[3].min(b.1[3])];
+                            if i[0] < i[2] - 0.5 && i[1] < i[3] - 0.5 && a.2 != b.2 && !a.2.trim().is_empty() && !b.2.trim().is_empty() && grid(i).any(|p| seen(a, p) && seen(b, p)) {
+                                bad.push(format!("OVERLAP {key}: {:?} ({}) and {:?} ({})", a.2, a.3, b.2, b.3));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        theme::apply(0);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
 }
