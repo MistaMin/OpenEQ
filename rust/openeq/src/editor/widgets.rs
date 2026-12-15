@@ -203,7 +203,7 @@ impl<'a> Ui<'a> {
         let mut b = cell;
         let title = gfx::take_top(&mut b, title_h);
         let value_area = gfx::take_bottom(&mut b, pill_h + 2.0);
-        gfx::fit_text(s, title, label, title_px, 7.5, if enabled { self.p.label } else { self.p.text_dim }, Align::Centre);
+        gfx::fit_text(s, title, label, title_px, 8.0, if enabled { self.p.label } else { self.p.text_dim }, Align::Centre);
         let area = gfx::reduced(b, 0.0, 2.0);
         let r = area.2.min(area.3) * 0.5;
         if r >= 6.0 {
@@ -240,7 +240,7 @@ impl<'a> Ui<'a> {
         }
         let ro = gfx::centred(value_area, (value_area.2 - 2.0).clamp(24.0, 76.0), pill_h);
         gfx::plate(s, ro, pill_h * 0.5, self.p.readout_fill, if hot { acc } else { self.p.readout_edge }, 1.0);
-        gfx::fit_text(s, gfx::reduced(ro, 5.0, 0.0), &format(kind, v), value_px, 7.5, if enabled { self.p.readout_text } else { self.p.readout_text_dim }, Align::Centre);
+        gfx::fit_text(s, gfx::reduced(ro, 5.0, 0.0), &format(kind, v), value_px, 8.0, if enabled { self.p.readout_text } else { self.p.readout_text_dim }, Align::Centre);
         self.add(cell, Hit::Knob { param, kind, label: label.to_string() }, enabled, tip);
     }
 
@@ -317,7 +317,7 @@ impl<'a> Ui<'a> {
         if !sub.is_empty() && room > 24.0 {
             let badge = (r.0 + 24.0 + tw, r.1 + 5.0, (gfx::text_width(sub, 8.5) + 12.0).min(room), 14.0);
             gfx::fill_round(s, badge, 7.0, alpha(accent, 0.16));
-            gfx::fit_text(s, gfx::reduced(badge, 6.0, 0.0), sub, 8.5, 7.0, self.accent_ink(accent), Align::Centre);
+            gfx::fit_text(s, gfx::reduced(badge, 6.0, 0.0), sub, 8.5, 8.0, self.accent_ink(accent), Align::Centre);
         }
         gfx::hline(s, (r.1 + 24.0).round(), r.0 + 1.0, r.0 + r.2 - 1.0, self.p.border_subtle);
     }
@@ -335,7 +335,7 @@ impl<'a> Ui<'a> {
         let changed = enabled && value != format(kind, PARAMS[param].default);
         gfx::plate(s, r, 4.0, self.p.surface, if changed || hot { theme::accent_text(accent, 0.1) } else { self.p.border_subtle }, 1.0);
         let lh = ((r.3 - 4.0) * 0.4).round();
-        gfx::fit_text(s, (r.0 + 2.0, r.1 + 2.0, r.2 - 4.0, lh), &label.to_uppercase(), 7.5, 6.0, self.p.text_dim, Align::Centre);
+        gfx::fit_text(s, (r.0 + 2.0, r.1 + 2.0, r.2 - 4.0, lh), &label.to_uppercase(), 8.0, 8.0, self.p.text_dim, Align::Centre);
         let value_ink = if !enabled {
             self.p.readout_text_dim
         } else if changed {
@@ -343,7 +343,7 @@ impl<'a> Ui<'a> {
         } else {
             self.p.readout_text
         };
-        gfx::fit_text(s, (r.0 + 2.0, r.1 + 2.0 + lh, r.2 - 4.0, r.3 - 4.0 - lh), &value, 9.0, 7.0, value_ink, Align::Centre);
+        gfx::fit_text(s, (r.0 + 2.0, r.1 + 2.0 + lh, r.2 - 4.0, r.3 - 4.0 - lh), &value, 9.0, 8.0, value_ink, Align::Centre);
         self.add(r, Hit::Knob { param, kind, label: label.to_string() }, enabled, tip);
     }
 
@@ -391,10 +391,10 @@ impl<'a> Ui<'a> {
         gfx::take_left(&mut b, 3.0);
         for (on, pip, col) in [(has_split, "S", self.p.split_trans), (has_dyn, "D", self.p.accent_primary)] {
             if on {
-                gfx::fit_text(s, gfx::take_right(&mut b, 8.0), pip, 7.5, 7.5, alpha(self.accent_ink(col), dim), Align::Right);
+                gfx::fit_text(s, gfx::take_right(&mut b, 9.0), pip, 8.0, 8.0, alpha(self.accent_ink(col), dim), Align::Right);
             }
         }
-        gfx::fit_text(s, b, label, 9.0, 7.0, if active { self.p.text_std } else { self.p.text_dim }, Align::Left);
+        gfx::fit_text(s, b, label, 9.0, 8.0, if active { self.p.text_std } else { self.p.text_dim }, Align::Left);
         self.add(r, Hit::Button(id), true, tip);
     }
 }
@@ -457,11 +457,15 @@ impl Meter {
         let ro = gfx::take_top(&mut mb, 16.0);
         gfx::plate(s, ro, 3.0, if over { darker(p.danger, 0.12) } else { p.readout_fill }, if over { alpha(WHITE, 0.7) } else { p.readout_edge }, 1.0);
         let mdb = g2db(max_peak, -100.0);
-        let mut text = if mdb <= -99.0 { "-inf".to_string() } else { format!("{:.1}", mdb) };
+        // A whole number: -inf below the floor, and any value that rounds to zero reads "0".
+        let mut text = if mdb <= -99.0 {
+            "-inf".to_string()
+        } else {
+            let n = fmt::round_to_int(mdb);
+            if n > 0 { format!("+{n}") } else { n.to_string() }
+        };
         if over && mdb < -0.05 {
             text = "CLIP".into();
-        } else if mdb > 0.0 {
-            text = format!("+{text}");
         }
         gfx::fit_text(s, gfx::reduced(ro, 2.0, 0.0), &text, 9.5, 8.5, if over { WHITE } else { p.readout_text }, Align::Centre);
         gfx::take_top(&mut mb, 4.0);
@@ -635,6 +639,25 @@ mod tests {
         assert_eq!(texts(41.0), 1);
         assert_eq!(texts(44.0), 9);
     }
+
+    #[test]
+    fn meter_readout_is_whole_numbers() {
+        let p = theme::get();
+        let readout = |peak: f32, over: bool| {
+            let mut s = Scene::new();
+            Meter::default().paint(&mut s, &p, (0.0, 0.0, 26.0, 200.0), peak, over);
+            let t: Vec<String> = runs(&s).into_iter().map(|(_, _, t)| t).collect();
+            assert_eq!(t.len(), 1, "a slim meter draws only its readout");
+            t[0].clone()
+        };
+        assert_eq!(readout(0.0, false), "-inf");
+        assert_eq!(readout(0.5, false), "-6");
+        assert_eq!(readout(0.98, false), "0");
+        assert_eq!(readout(1.0, false), "0");
+        assert_eq!(readout(1.12, false), "+1");
+        assert_eq!(readout(0.5, true), "CLIP");
+    }
+
     #[test]
     fn knob_arc_scratch_reuses_its_buffer() {
         let v = defaults();
