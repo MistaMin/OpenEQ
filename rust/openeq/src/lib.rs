@@ -29,10 +29,10 @@ use openplugin::prelude::*;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-pub const VERSION_LABEL: &str = "1.1.0";
+pub const VERSION_LABEL: &str = "1.2.0";
 
 // PR-2: the JUCE build's identity, kept so hosts open old sessions with the port.
-static INFO: PluginInfo = PluginInfo::new("com.opengrid.openeq", "OpenEQ", "OpenEQ", "1.1.0", Category::Eq, &PARAMS)
+static INFO: PluginInfo = PluginInfo::new("com.opengrid.openeq", "OpenEQ", "OpenEQ", "1.2.0", Category::Eq, &PARAMS)
     .with_url("https://github.com/MistaMin/OpenEQ")
     .with_editor(true);
 

@@ -740,7 +740,7 @@ impl Editor for OpenEqEditor {
         if self.tab == Tab::Dyn {
             let b = self.graph.selected;
             let (e, t, gg) = self.sh().map(|s| (s.dyn_envelope_db[b].load(), s.dyn_threshold_db[b].load(), s.dyn_gain_db[b].load())).unwrap_or((-100.0, -24.0, 0.0));
-            let q = |v: f32| ((v * 10.0).round() as i32) as u32;
+            let q = |v: f32| fmt::round_to_int(v) as u32;
             let now = [q(e), q(t), q(gg), 0];
             if now != self.last_chrome_readout {
                 self.last_chrome_readout = now;
