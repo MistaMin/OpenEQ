@@ -3,7 +3,7 @@
 
 use openeq::OpenEQ;
 use openplugin::core::editor::{Key, Modifiers};
-use openplugin::core::{Editor, EditorHost, Plugin};
+use openplugin::core::{Editor, EditorHost, Plugin, TrackInfo};
 use std::io::Write;
 
 fn save(ed: &mut dyn Editor, dir: &str, name: &str) {
@@ -92,10 +92,27 @@ fn main() {
         ed.key_down(Key::Escape, Modifiers::NONE);
     }
     if let Some((x, y)) = find("Instances in this session") {
+        // Refresh hit regions after closing Settings so the top-bar instance key responds cleanly.
+        ed.tick(1.0 / 60.0);
+        let _ = ed.render(1.0);
+        let mut p2 = OpenEQ::default();
+        let mut p3 = OpenEQ::default();
+        let track = |name: &str, colour: Option<u32>| {
+            let mut t = TrackInfo::default();
+            t.name = Some(name.into());
+            t.colour = colour;
+            t
+        };
+        p.track_info_changed(&track("Kick Bus", Some(0xd941_41ff)));
+        p2.track_info_changed(&track("Lead Vox", Some(0x3590_f3ff)));
+        p3.track_info_changed(&track("Instance 3", None));
+        ed.tick(1.0 / 60.0);
         ed.mouse_down(x, y, 1);
         ed.mouse_up(x, y);
         save(ed.as_mut(), &dir, "09_instances");
         ed.key_down(Key::Escape, Modifiers::NONE);
+        ed.tick(1.0 / 60.0);
+        let _ = ed.render(1.0);
     }
     ed.key_down(Key::Char('c'), Modifiers::NONE);
     save(ed.as_mut(), &dir, "10_inspector_closed");
