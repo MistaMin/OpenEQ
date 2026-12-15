@@ -9,6 +9,7 @@
 //! so frames needed only for their hit regions are painted small. Full-size snapshots, about ten
 //! seconds each, are painted and written only when OPENEQ_RUST_UI_CAPTURE_DIR names a folder:
 //! `OPENEQ_RUST_UI_CAPTURE_DIR=<dir> cargo test --test editor_ui render_ui_snapshots`.
+//! The frame-time gate is `frame_cost`, ignored in a plain run: `cargo test --release --test editor_ui frame_cost -- --ignored --nocapture`.
 
 use openeq::controller::is_band_used;
 use openeq::editor::{theme, DynView, OpenEqEditor, Tab};
@@ -19,6 +20,7 @@ use openplugin::core::editor::{Key, Modifiers};
 use openplugin::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 // The editor's button ids (src/editor/actions.rs), which the crate does not export.
 const B_SETTINGS: i32 = 2;
@@ -36,6 +38,14 @@ const CHILD: &str = "OPENEQ_EDITOR_UI_CHILD";
 /// Paint scale of a frame needed only for its hit regions, which are in points at any scale: the
 /// smallest the canvas paints at.
 const QUICK: f32 = 0.25;
+/// The window sizes the host may give the editor: the minimum, the usual one and the largest.
+const SIZES: [(u32, u32); 3] = [(1100, 640), (1500, 860), (1900, 1200)];
+/// The pages of the frame-time gate, by the ids that `PAGES=` takes.
+const PAGES: [&str; 12] = ["eq", "dyn-main", "dyn-detector", "split", "reso", "list", "engine", "io", "settings", "water", "spectro", "spec3d"];
+/// Ticks of 30 Hz audio before a page is timed. The analyzer runs at least every second tick, so
+/// this fills the 240-row spectrogram.
+const WARMUP: usize = 480;
+const FRAMES: usize = 15;
 
 /// In the parent: runs `test` in a child process (see the top of the file), fails if it failed,
 /// and returns true. In the child: returns false, and the test runs.
@@ -46,14 +56,17 @@ fn in_child(test: &str) -> bool {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("editor_ui-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch settings folder");
+    // The child runs ignored tests too, so that frame_cost, which is ignored in a plain run, runs.
     let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
-        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .args([test, "--exact", "--nocapture", "--test-threads=1", "--include-ignored"])
         .env(CHILD, "1")
         .env("OPENEQ_STORAGE", &dir)
         .output()
         .expect("run the test binary");
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(out.status.success(), "{test} failed:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{test} failed:\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    print!("{stdout}");
     true
 }
 
@@ -108,6 +121,136 @@ fn mean_luma(pixels: &[u32]) -> f64 {
     sum / pixels.len().max(1) as f64
 }
 
+/// `frames` samples of live stereo noise, fed in host-sized blocks.
+fn feed(plugin: &mut OpenEQ, seed: &mut u32, frames: usize) {
+    for start in (0..frames).step_by(512) {
+        let n = (frames - start).min(512);
+        let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
+        for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+            *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *a = ((*seed >> 8) as f32 / 16_777_216.0 - 0.5) * 0.4;
+            *b = *a;
+        }
+        let mut io: [&mut [f32]; 2] = [&mut l, &mut r];
+        plugin.process(&mut io, n);
+    }
+}
+
+/// A fresh plugin with the five bells of the live benchmark, after 40 blocks of noise.
+fn five_bells(seed: &mut u32) -> OpenEQ {
+    let mut plugin = OpenEQ::default();
+    plugin.prepare(48_000.0, 512, 2);
+    for (i, freq, gain) in [(0usize, 80.0, 4.0), (1, 250.0, -3.0), (2, 1000.0, 3.0), (3, 3200.0, -2.5), (4, 8000.0, 2.0)] {
+        plugin.set_param_index(bp(i, bk::ACTIVE), 1.0);
+        plugin.set_param_index(bp(i, bk::SHOWN), 1.0);
+        plugin.set_param_index(bp(i, bk::TYPE), 0.0);
+        plugin.set_param_index(bp(i, bk::FREQ), freq);
+        plugin.set_param_index(bp(i, bk::GAIN), gain);
+    }
+    for _ in 0..40 {
+        feed(&mut plugin, seed, 512);
+    }
+    plugin
+}
+
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    if v.is_empty() {
+        return 0.0;
+    }
+    let mid = v.len() / 2;
+    if v.len().is_multiple_of(2) { (v[mid - 1] + v[mid]) * 0.5 } else { v[mid] }
+}
+
+/// One host frame at `scale`: tick, damage, then render when anything changed. Returns its
+/// milliseconds and the share of the window the damage covers.
+fn timed_frame(ed: &mut OpenEqEditor, scale: f32) -> (f64, f64) {
+    let t = Instant::now();
+    ed.tick(1.0 / 30.0);
+    let (w, h) = ed.size();
+    let share = match ed.damage() {
+        Some(rects) if rects.is_empty() => 0.0,
+        Some(rects) => rects.iter().map(|r| f64::from(r.w * r.h)).sum::<f64>() / (f64::from(w) * f64::from(h)),
+        None => 1.0,
+    };
+    if share > 0.0 {
+        let _ = ed.render(scale);
+    }
+    (t.elapsed().as_secs_f64() * 1000.0, share.min(1.0))
+}
+
+/// The centre of the control whose tooltip starts with `prefix`, for the controls without an id here.
+fn tip_centre(ed: &OpenEqEditor, prefix: &str) -> (f32, f32) {
+    let t = ed.tooltips().into_iter().find(|t| t.text.starts_with(prefix)).unwrap_or_else(|| panic!("no control tipped {prefix:?}"));
+    (t.rect.x + t.rect.w * 0.5, t.rect.y + t.rect.h * 0.5)
+}
+
+fn click_tip(ed: &mut OpenEqEditor, prefix: &str) {
+    let (x, y) = tip_centre(ed, prefix);
+    ed.mouse_down(x, y, 1);
+    ed.mouse_up(x, y);
+    frame(ed);
+}
+
+/// Steps the analyzer view `steps` times with the wheel over its key: POST, PRE, SIDE, WATER, SPECTRO, SPEC 3D.
+fn wheel_view(ed: &mut OpenEqEditor, steps: usize) {
+    let (x, y) = tip_centre(ed, "Analyzer view");
+    for _ in 0..steps {
+        ed.wheel(x, y, -1.0);
+    }
+    frame(ed);
+}
+
+/// Brings `ed` to `page` as a user would: a key, a click on a tipped control, or wheel steps.
+fn goto(ed: &mut OpenEqEditor, page: &str) {
+    match page {
+        "eq" => {}
+        "dyn-main" => key(ed, Key::Char('2')),
+        "dyn-detector" => {
+            key(ed, Key::Char('2'));
+            click_tip(ed, "Detector filter");
+        }
+        "split" => key(ed, Key::Char('3')),
+        "reso" => key(ed, Key::Char('4')),
+        "list" => key(ed, Key::Char('5')),
+        "engine" => key(ed, Key::Char('e')),
+        "io" => key(ed, Key::Char('i')),
+        "settings" => click_tip(ed, "Global settings"),
+        "water" => wheel_view(ed, 3),
+        "spectro" => wheel_view(ed, 4),
+        "spec3d" => wheel_view(ed, 5),
+        _ => panic!("unknown page {page:?}; pages are {PAGES:?}"),
+    }
+}
+
+/// `blocks` 512-sample blocks of tones over quiet noise, from sample `at`; returns the next sample.
+fn tones(plugin: &mut OpenEQ, seed: &mut u32, mut at: usize, blocks: usize) -> usize {
+    for _ in 0..blocks {
+        let mut ch = [vec![0.0f32; 512], vec![0.0f32; 512]];
+        for i in 0..512 {
+            let t = (at + i) as f32 / 48000.0 * std::f32::consts::TAU;
+            let tone = 0.22 * (t * 110.0).sin() + 0.16 * (t * 440.0).sin() + 0.12 * (t * 1000.0).sin() + 0.08 * (t * 3200.0).sin() + 0.05 * (t * 8000.0).sin();
+            for (c, out) in ch.iter_mut().enumerate() {
+                *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                out[i] = tone * (1.0 - 0.1 * c as f32) + 0.06 * ((*seed >> 8) as f32 / 16_777_216.0 - 0.5);
+            }
+        }
+        let mut io: Vec<&mut [f32]> = ch.iter_mut().map(|c| c.as_mut_slice()).collect();
+        plugin.process(&mut io, 512);
+        at += 512;
+    }
+    at
+}
+
+/// `ticks` host ticks at 30 Hz, each after three blocks of tones, so the analyzer fills its trace.
+fn play(ed: &mut OpenEqEditor, plugin: &mut OpenEQ, seed: &mut u32, mut at: usize, ticks: usize) -> usize {
+    for _ in 0..ticks {
+        at = tones(plugin, seed, at, 3);
+        ed.tick(1.0 / 30.0);
+    }
+    at
+}
+
 #[test]
 fn layout_fits_all_window_sizes() {
     if in_child("layout_fits_all_window_sizes") {
@@ -115,7 +258,7 @@ fn layout_fits_all_window_sizes() {
     }
     let plugin = OpenEQ::default();
     let mut ed = open(&plugin, 1500, 860);
-    for (w, h) in [(1100u32, 640u32), (1500, 860), (1900, 1200)] {
+    for (w, h) in SIZES {
         ed.resize(w, h);
         ed.tick(1.0 / 60.0);
         let f = ed.render(1.0);
@@ -140,14 +283,20 @@ fn inspector_tabs_constant_height_and_band_navigation() {
     let plugin = OpenEQ::default();
     let sh = shared(&plugin);
     let mut ed = open(&plugin, 1500, 860);
-    let mut height = None;
-    for (i, t) in TABS.iter().enumerate() {
-        click(&mut ed, B_TAB0 + i as i32);
-        assert_eq!(ed.current_tab(), *t);
-        assert!(ed.is_inspector_open(), "{t:?}");
-        let h = ed.inspector_bounds().3;
-        assert_eq!(*height.get_or_insert(h), h, "the inspector changes height on {t:?}");
+    for (w, h) in SIZES {
+        ed.resize(w, h);
+        frame(&mut ed);
+        let mut height = None;
+        for (i, t) in TABS.iter().enumerate() {
+            click(&mut ed, B_TAB0 + i as i32);
+            assert_eq!(ed.current_tab(), *t, "{w}x{h}");
+            assert!(ed.is_inspector_open(), "{t:?} at {w}x{h}");
+            let inspector = ed.inspector_bounds().3;
+            assert_eq!(*height.get_or_insert(inspector), inspector, "the inspector changes height on {t:?} at {w}x{h}");
+        }
     }
+    ed.resize(1500, 860);
+    frame(&mut ed);
 
     click(&mut ed, B_TAB0 + 1);
     click(&mut ed, B_DYN_VIEW0 + 1);
@@ -201,16 +350,18 @@ fn popovers_toggle_and_dismiss() {
         return;
     }
     let plugin = OpenEQ::default();
-    let mut ed = open(&plugin, 1500, 860);
-    click(&mut ed, B_ENGINE);
-    assert!(ed.is_engine_open() && !ed.is_io_open());
-    click(&mut ed, B_IO);
-    assert!(ed.is_io_open() && !ed.is_engine_open());
-    let (x, y) = empty_graph_point(&ed);
-    ed.mouse_down(x, y, 1);
-    ed.mouse_up(x, y);
-    frame(&mut ed);
-    assert!(!ed.is_io_open() && !ed.is_engine_open(), "a click on the graph at ({x}, {y}) left a popover open");
+    for (w, h) in SIZES {
+        let mut ed = open(&plugin, w, h);
+        click(&mut ed, B_ENGINE);
+        assert!(ed.is_engine_open() && !ed.is_io_open(), "{w}x{h}");
+        click(&mut ed, B_IO);
+        assert!(ed.is_io_open() && !ed.is_engine_open(), "{w}x{h}");
+        let (x, y) = empty_graph_point(&ed);
+        ed.mouse_down(x, y, 1);
+        ed.mouse_up(x, y);
+        frame(&mut ed);
+        assert!(!ed.is_io_open() && !ed.is_engine_open(), "{w}x{h}: a click on the graph at ({x}, {y}) left a popover open");
+    }
 }
 
 #[test]
@@ -219,18 +370,20 @@ fn all_three_themes_render_cleanly() {
         return;
     }
     let plugin = OpenEQ::default();
-    let mut ed = open(&plugin, 1500, 860);
-    let mut luma = [0.0f64; 3];
-    for (i, l) in luma.iter_mut().enumerate() {
-        theme::apply(i as i32);
-        ed.tick(1.0 / 60.0);
-        let f = ed.render(1.0);
-        assert_eq!(f.pixels.len(), f.width * f.height);
-        assert!(f.pixels.iter().any(|&p| p != f.pixels[0]), "theme {i}: the frame is one colour");
-        *l = mean_luma(f.pixels);
+    for (w, h) in SIZES {
+        let mut ed = open(&plugin, w, h);
+        let mut luma = [0.0f64; 3];
+        for (i, l) in luma.iter_mut().enumerate() {
+            theme::apply(i as i32);
+            ed.tick(1.0 / 60.0);
+            let f = ed.render(1.0);
+            assert_eq!(f.pixels.len(), f.width * f.height);
+            assert!(f.pixels.iter().any(|&p| p != f.pixels[0]), "{w}x{h} theme {i}: the frame is one colour");
+            *l = mean_luma(f.pixels);
+        }
+        assert!(luma[1] > luma[0] + 60.0 && luma[1] > luma[2] + 60.0, "{w}x{h}: Light is not clearly brighter: Graphite {:.0}, Light {:.0}, High contrast {:.0}", luma[0], luma[1], luma[2]);
     }
     theme::apply(0);
-    assert!(luma[1] > luma[0] + 60.0 && luma[1] > luma[2] + 60.0, "Light is not clearly brighter: Graphite {:.0}, Light {:.0}, High contrast {:.0}", luma[0], luma[1], luma[2]);
 }
 
 #[test]
@@ -257,19 +410,7 @@ fn render_ui_snapshots() {
     plugin.prepare(48000.0, 512, 2);
     // A second of tones over quiet noise, so the spectrum, the meters and the suppressor move.
     let mut seed = 0x2545_f491u32;
-    for block in 0..60 {
-        let mut ch = [vec![0.0f32; 512], vec![0.0f32; 512]];
-        for i in 0..512 {
-            let t = (block * 512 + i) as f32 / 48000.0 * std::f32::consts::TAU;
-            let tone = 0.22 * (t * 110.0).sin() + 0.16 * (t * 440.0).sin() + 0.12 * (t * 1000.0).sin() + 0.08 * (t * 3200.0).sin() + 0.05 * (t * 8000.0).sin();
-            for (c, out) in ch.iter_mut().enumerate() {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                out[i] = tone * (1.0 - 0.1 * c as f32) + 0.06 * ((seed >> 8) as f32 / 16_777_216.0 - 0.5);
-            }
-        }
-        let mut io: Vec<&mut [f32]> = ch.iter_mut().map(|c| c.as_mut_slice()).collect();
-        plugin.process(&mut io, 512);
-    }
+    let mut at = tones(&mut plugin, &mut seed, 0, 60);
 
     let mut ed = open(&plugin, 1500, 860);
     theme::apply(0);
@@ -328,6 +469,28 @@ fn render_ui_snapshots() {
     shot(&mut ed, "07-graphite-engine-popover.png");
     click(&mut ed, B_IO);
     shot(&mut ed, "08-graphite-io-popover.png");
+
+    // The settings sheet, then the analyzer's three views on the EQ tab, each after a few seconds of
+    // tones so its trace is full.
+    key(&mut ed, Key::Char('1'));
+    key(&mut ed, Key::Char('i'));
+    click_tip(&mut ed, "Global settings");
+    shot(&mut ed, "13-graphite-settings.png");
+    key(&mut ed, Key::Escape);
+    wheel_view(&mut ed, 3);
+    at = play(&mut ed, &mut plugin, &mut seed, at, 480);
+    shot(&mut ed, "14-graphite-water.png");
+    wheel_view(&mut ed, 1);
+    at = play(&mut ed, &mut plugin, &mut seed, at, 480);
+    shot(&mut ed, "15-graphite-spectro.png");
+    wheel_view(&mut ed, 1);
+    play(&mut ed, &mut plugin, &mut seed, at, 480);
+    shot(&mut ed, "16-graphite-spec3d.png");
+
+    // Back to POST, at the largest window size.
+    wheel_view(&mut ed, 1);
+    ed.resize(1900, 1200);
+    shot(&mut ed, "17-graphite-max-1900x1200.png");
     theme::apply(0);
 }
 
@@ -339,29 +502,31 @@ fn settled_frame_matches_a_full_repaint() {
     }
     let mut plugin = OpenEQ::default();
     plugin.prepare(48_000.0, 512, 2);
-    let mut ed = OpenEqEditor::new(EditorHost::detached());
-    ed.bind(plugin.editor_state());
-    ed.resize(1500, 860);
-    for _ in 0..180 {
-        ed.tick(1.0 / 60.0);
-    }
-    let _ = ed.render(QUICK);
-    for _ in 0..40 {
-        ed.tick(1.0 / 60.0);
+    for (w, h) in SIZES {
+        let mut ed = OpenEqEditor::new(EditorHost::detached());
+        ed.bind(plugin.editor_state());
+        ed.resize(w, h);
+        for _ in 0..180 {
+            ed.tick(1.0 / 60.0);
+        }
         let _ = ed.render(QUICK);
-    }
-    let settled = {
-        let frame = ed.render(QUICK);
-        frame.pixels.to_vec()
-    };
-    ed.resize(1500, 860);
-    let full = ed.render(QUICK);
-    assert_eq!(full.pixels, settled.as_slice(), "a full repaint of a settled editor changed pixels");
-    ed.tick(1.0 / 60.0);
-    let clean = ed.damage().is_some_and(|r| r.is_empty());
-    if clean {
-        let idle = ed.render(QUICK);
-        assert_eq!(idle.pixels, settled.as_slice(), "a clean frame changed pixels");
+        for _ in 0..40 {
+            ed.tick(1.0 / 60.0);
+            let _ = ed.render(QUICK);
+        }
+        let settled = {
+            let frame = ed.render(QUICK);
+            frame.pixels.to_vec()
+        };
+        ed.resize(w, h);
+        let full = ed.render(QUICK);
+        assert_eq!(full.pixels, settled.as_slice(), "{w}x{h}: a full repaint of a settled editor changed pixels");
+        ed.tick(1.0 / 60.0);
+        let clean = ed.damage().is_some_and(|r| r.is_empty());
+        if clean {
+            let idle = ed.render(QUICK);
+            assert_eq!(idle.pixels, settled.as_slice(), "{w}x{h}: a clean frame changed pixels");
+        }
     }
 }
 
@@ -372,12 +537,54 @@ fn scale_change_repaints_an_open_popover() {
         return;
     }
     let plugin = OpenEQ::default();
-    let mut ed = open(&plugin, 1500, 860);
-    click(&mut ed, B_ENGINE);
-    let got = ed.render(1.0).pixels.to_vec();
-    ed.resize(1500, 860);
-    let expected = ed.render(1.0);
-    assert_eq!(got.as_slice(), expected.pixels, "the scale change left the plot and popover blank");
+    for (w, h) in SIZES {
+        let mut ed = open(&plugin, w, h);
+        click(&mut ed, B_ENGINE);
+        let got = ed.render(1.0).pixels.to_vec();
+        ed.resize(w, h);
+        let expected = ed.render(1.0);
+        assert_eq!(got.as_slice(), expected.pixels, "{w}x{h}: the scale change left the plot and popover blank");
+    }
+}
+
+/// The frame-time gate: every page at 1500x860, timed at 2x over 15 frames of 30 Hz live noise after
+/// a warmup. A page whose median frame reaches 33 ms fails. PAGES=eq,water,... times only those pages.
+#[test]
+#[ignore = "frame-time gate: cargo test --release --test editor_ui frame_cost -- --ignored --nocapture"]
+fn frame_cost() {
+    if in_child("frame_cost") {
+        return;
+    }
+    let only: Vec<String> = std::env::var("PAGES").unwrap_or_default().split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+    assert!(only.iter().all(|p| PAGES.contains(&p.as_str())), "PAGES names are {PAGES:?}");
+    let mut seed = 1u32;
+    let mut over = Vec::new();
+    for page in PAGES.into_iter().filter(|p| only.is_empty() || only.iter().any(|o| o == *p)) {
+        // A fresh plugin per page: the analyzer source lives in the plugin, so each page starts at POST.
+        let mut plugin = five_bells(&mut seed);
+        let mut ed = open(&plugin, 1500, 860);
+        goto(&mut ed, page);
+        for _ in 0..WARMUP {
+            feed(&mut plugin, &mut seed, 1600);
+            ed.tick(1.0 / 30.0);
+        }
+        let _ = ed.render(2.0);
+        let mut ms = Vec::with_capacity(FRAMES);
+        let mut dirty = 0.0;
+        for _ in 0..FRAMES {
+            feed(&mut plugin, &mut seed, 1600);
+            let (t, share) = timed_frame(&mut ed, 2.0);
+            ms.push(t);
+            dirty += share;
+        }
+        let worst = ms.iter().copied().fold(0.0, f64::max);
+        let med = median(&mut ms);
+        println!("{page:>12} render(2.0) median_ms={med:.2} max_ms={worst:.2} dirty_pct={:.1}", 100.0 * dirty / FRAMES as f64);
+        if med >= 33.0 {
+            over.push(page);
+        }
+    }
+    assert!(over.is_empty(), "median frame of 33 ms or more on {over:?}");
 }
 
 #[test]
