@@ -20,7 +20,8 @@ pub fn frequency(hz: f32) -> String {
 
 pub fn gain_db(db: f32) -> String {
     let sign = if db > 0.01 { "+" } else { "" };
-    format!("{sign}{}", fixed(db, 1))
+    let body = fixed(db, 1);
+    format!("{sign}{}", if body == "-0.0" { "0.0" } else { &body })
 }
 
 pub fn q_factor(q: f32) -> String {
@@ -205,7 +206,8 @@ mod tests {
         assert_eq!(frequency(999.6), "1000");
         assert_eq!(frequency(1234.0), "1.2k");
         assert_eq!(gain_db(3.0), "+3.0");
-        assert_eq!(gain_db(-0.004), "-0.0");
+        assert_eq!(gain_db(-0.004), "0.0");
+        assert_eq!(gain_db(-0.02), "0.0");
         assert_eq!(q_factor(1.0), "1.00");
         assert_eq!(pan(-40.0), "L40");
         assert_eq!(note_name(440.0), "A4");

@@ -197,7 +197,7 @@ fn summary(ed: &OpenEqEditor) -> String {
     match ed.tab {
         Tab::Dyn => {
             let (e, t, gg) = dyn_meters(ed, b);
-            format!("E {:.1}  T {:.1}  G {:.1}", e, t, gg)
+            format!("E {}  T {}  G {}", fmt::round_to_int(e), fmt::round_to_int(t), fmt::round_to_int(gg))
         }
         Tab::Split => format!("TRANSIENT {}   TONAL {}", fmt::gain_db(ed.v(bp(b, bk::SPLIT_TRANS))), fmt::gain_db(ed.v(bp(b, bk::SPLIT_TAIL)))),
         Tab::Spec => {
@@ -436,7 +436,7 @@ fn paint_split_meter(s: &mut Scene, p: &theme::Palette, b: R, m: [f32; 3]) {
         }
     }
     let y = start + 41.0;
-    gfx::text(s, (b.0 + 6.0, y - 2.0, label_w, 10.0), "RATIO", 7.5, p.text_dim, Align::Left);
+    gfx::text(s, (b.0 + 6.0, y - 2.0, label_w, 10.0), "RATIO", 8.0, p.text_dim, Align::Left);
     s.fill_round(gfx::rect((bar_x, y, bar_w, 6.0)), 3.0, alpha(p.split_trans, 0.45), alpha(p.split_tonal, 0.45), false);
     gfx::vline(s, bar_x + bar_w * 0.5, y - 1.0, y + 7.0, alpha(p.text_bright, 0.4));
     let nx = bar_x + bar_w * (1.0 - m[2].clamp(0.0, 1.0));
@@ -692,7 +692,9 @@ pub fn paint_settings(ed: &mut OpenEqEditor, s: &mut Scene, ui: &mut Ui, full: R
                 gfx::text(s, (line.0, line.1, 290.0, 26.0), label, 12.0, p.text_std, Align::Left);
                 let k = (line.0 + 300.0, line.1 + 2.0, 220.0, 22.0);
                 key(ui, s, k, items.get(*idx as usize).copied().unwrap_or(""), p.accent_primary, id, "");
-                gfx::text(s, (k.0 + k.2 - 18.0, k.1, 12.0, k.3), "\u{25BC}", 7.0, p.text_dim, Align::Centre);
+                // The bundled face has no small triangle: the combo's caret is geometry, like the choice keys.
+                let (cx, cy) = (k.0 + k.2 - 12.0, k.1 + k.3 * 0.5);
+                s.fill_poly(vec![Point::new(cx - 3.0, cy - 1.5), Point::new(cx + 3.0, cy - 1.5), Point::new(cx, cy + 2.0)], p.text_dim, p.text_dim);
             }
             Row::Slider(label, _, lo, hi, unit, v) => {
                 gfx::text(s, (line.0, line.1, 290.0, 26.0), label, 12.0, p.text_std, Align::Left);
@@ -787,6 +789,14 @@ mod tests {
             }
         }
     }
+    /// The Dyn summary reads whole numbers, and a signed zero reads 0.
+    #[test]
+    fn dyn_summary_reads_whole_numbers() {
+        let mut ed = OpenEqEditor::new(EditorHost::detached());
+        ed.tab = Tab::Dyn;
+        assert_eq!(summary(&ed), "E -100  T -24  G 0");
+    }
+
     #[test]
     fn shadowed_fill_matches_the_two_stage_shadow_blend() {
         for (fill, sa) in [(C(0xf513181e), 0.55), (C(0xf513181e), 0.35), (C(0xf8ffffff), 0.55)] {
