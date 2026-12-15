@@ -191,23 +191,29 @@ impl OpenEqEditor {
         notes.join(". ")
     }
 
-    /// Full paint for tests that read hit regions. The frame path uses [`Self::paint_pass`].
+    /// Full paint for tests that read hit regions. The frame path uses the static, dynamic and
+    /// chrome passes separately.
     #[cfg(test)]
     pub(super) fn paint(&mut self, s: &mut Scene) {
-        self.regions = self.paint_pass(s, true, true, true);
+        let static_regions = self.paint_static(s);
+        let mut dyn_regions = self.paint_dynamic(s, true, true);
+        let chrome_regions = self.paint_chrome(s);
+        dyn_regions.extend(chrome_regions);
+        self.static_regions = static_regions.clone();
+        let mut regions = static_regions;
+        regions.extend(dyn_regions);
+        self.regions = regions;
     }
 
-    /// `plate` is the chassis (cached). `meters` is the rails. `plot` is the spectrum, the curves,
-    /// and everything drawn above them. The HUD is in `plot` because its stroke sits on the plot edge.
+    /// The chassis and the chrome that only changes on interaction: top bar, HUD and keys.
     #[allow(clippy::too_many_lines)]
-    pub(super) fn paint_pass(&mut self, s: &mut Scene, plate: bool, meters: bool, plot: bool) -> Vec<Region> {
+    pub(super) fn paint_static(&mut self, s: &mut Scene) -> Vec<Region> {
         let values = self.values.clone();
         let mut ui = Ui::new(&values, self.hover, self.pressed.clone());
         let p = ui.p;
         let l = self.layout();
         let full: R = (0.0, 0.0, self.width, self.height);
         let gb = l.graph_bounds;
-        if plate {
         let (cx, cy) = (self.width * 0.5, self.height * 0.5);
         let outer_r = self.width * 0.72 * 0.82;
         let outer_covers = outer_r >= (cx * cx + cy * cy).sqrt() + 1.0;
@@ -256,18 +262,46 @@ impl OpenEqEditor {
         s.glow_round(gfx::rect(gfx::reduced(gb, gb.2 * 0.25, gb.3 * 0.25)), 6.0, alpha(p.signal_glow, 0.10), gb.3 * 0.4, Default::default());
         gfx::stroke_ring(s, gb, 6.0, p.scope_border, 1.0);
         gfx::stroke_ring(s, gfx::reduced(gb, 1.5, 1.5), 5.0, C(0x2affffff), 0.75);
+        let source = self.sh().map(|sh| sh.spectrum_source.load(Ordering::Relaxed)).unwrap_or(0);
+        if source >= 3 {
+            gfx::fill_round(s, l.plot, 4.0, p.graph_background);
         }
+        if let Some(sh) = self.ctl.clone() {
+            let snap = sh.graph.read();
+            let mut graph = std::mem::take(&mut self.graph);
+            gfx::set_curve_clip(l.plot, 4.0);
+            graph.paint_response_fill(s, &super::actions::ReadCtx { ed: self }, &snap);
+            gfx::clear_curve_clip();
+            self.graph = graph;
+        }
+        let notice = self.restriction_notice();
+        if !notice.is_empty() {
+            let r = (gb.0 + 10.0, gb.1 + 8.0, (gfx::text_width(&notice, 10.5) + 22.0).min(gb.2 - 350.0).max(0.0), 22.0);
+            gfx::fill_round(s, r, 11.0, p.popover_bg);
+            gfx::stroke_round(s, r, 11.0, alpha(p.warn, 0.7), 1.0);
+            gfx::text(s, gfx::reduced(r, 11.0, 0.0), &notice, 10.5, p.menu_text, Align::Left);
+        }
+        self.paint_hud(s, &mut ui, l.hud);
+        if let Some(k) = l.keys {
+            self.paint_keys(s, k);
+        }
+        self.paint_input_static(s, &mut ui, l.input_rail);
+        self.paint_output_static(s, &mut ui, l.output_rail);
+        ui.regions
+    }
+
+    /// The live part of the frame: meter rails, the plot (analyzer and graph), and the chrome blit.
+    pub(super) fn paint_dynamic(&mut self, s: &mut Scene, meters: bool, plot: bool) -> Vec<Region> {
+        let l = self.layout();
         if meters {
-            self.paint_input(s, &mut ui, l.input_rail);
-            self.paint_output(s, &mut ui, l.output_rail);
+            self.paint_meters(s, &l);
         }
         if plot {
-            let gb = l.graph_bounds;
             let plot = l.plot;
             if let Some(sh) = self.ctl.clone() {
-                s.clip_round(gfx::rect(plot), 4.0);
                 super::path_raster::set_solid_clip(gfx::rect(plot), 4.0);
                 let source = sh.spectrum_source.load(Ordering::Relaxed);
+                gfx::set_curve_clip(plot, 4.0);
                 self.analyzer.paint(s, plot, &sh, source, sh.base_sample_rate.load(), sh.display_tilt.load(), crate::settings::spectrum_centre_hz());
                 self.graph.rect = plot;
                 let snap = sh.graph.read();
@@ -275,47 +309,47 @@ impl OpenEqEditor {
                 let mut graph = std::mem::take(&mut self.graph);
                 graph.paint(s, &super::actions::ReadCtx { ed: self }, &snap);
                 self.graph = graph;
-                s.pop_clip();
+                gfx::clear_curve_clip();
                 super::path_raster::clear_solid_clip();
             }
-            let notice = self.restriction_notice();
-            if !notice.is_empty() {
-                let r = (gb.0 + 10.0, gb.1 + 8.0, (gfx::text_width(&notice, 10.5) + 22.0).min(gb.2 - 350.0).max(0.0), 22.0);
-                gfx::fill_round(s, r, 11.0, p.popover_bg);
-                gfx::stroke_round(s, r, 11.0, alpha(p.warn, 0.7), 1.0);
-                gfx::text(s, gfx::reduced(r, 11.0, 0.0), &notice, 10.5, p.menu_text, Align::Left);
+        }
+        Vec::new()
+    }
+
+    /// Floating chrome over the graph: notice, inspector, popovers, modals and the menu. The caller
+    /// bakes it into one premultiplied alpha image.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn paint_chrome(&mut self, s: &mut Scene) -> Vec<Region> {
+        let values = self.values.clone();
+        let mut ui = Ui::new(&values, self.hover, self.pressed.clone());
+        let l = self.layout();
+        let full: R = (0.0, 0.0, self.width, self.height);
+        panels::paint_inspector(self, s, &mut ui, l.inspector);
+        if let Some(r) = l.engine_popover {
+            paint_engine_popover(s, &mut ui, r);
+        }
+        if let Some(r) = l.io_popover {
+            paint_io_popover(s, &mut ui, r);
+        }
+        if self.settings_open {
+            panels::paint_settings(self, s, &mut ui, full);
+        }
+        if let Some((title, body)) = self.alert.clone() {
+            let w = 420.0f32;
+            let lines = goodlookindri_shell::text::wrap(&body, 12.0, w - 32.0);
+            let h = 86.0 + lines.len() as f32 * 16.0;
+            let r = ((self.width - w) * 0.5, (self.height - h) * 0.5, w, h);
+            gfx::fill(s, full, alpha(C(0xff000000), 0.35));
+            gfx::fill_round(s, r, 6.0, C(0xff1b2125));
+            gfx::stroke_round(s, r, 6.0, C(0xff3a454c), 1.0);
+            gfx::text(s, (r.0 + 16.0, r.1 + 10.0, w - 32.0, 20.0), &title, 13.0, C(0xffffffff), Align::Left);
+            for (i, line) in lines.iter().enumerate() {
+                gfx::text(s, (r.0 + 16.0, r.1 + 38.0 + i as f32 * 16.0, w - 32.0, 16.0), line, 12.0, C(0xffd0d6da), Align::Left);
             }
-            self.paint_hud(s, &mut ui, l.hud);
-            if let Some(k) = l.keys {
-                self.paint_keys(s, k);
-            }
-            panels::paint_inspector(self, s, &mut ui, l.inspector);
-            if let Some(r) = l.engine_popover {
-                paint_engine_popover(s, &mut ui, r);
-            }
-            if let Some(r) = l.io_popover {
-                paint_io_popover(s, &mut ui, r);
-            }
-            if self.settings_open {
-                panels::paint_settings(self, s, &mut ui, full);
-            }
-            if let Some((title, body)) = self.alert.clone() {
-                let w = 420.0f32;
-                let lines = goodlookindri_shell::text::wrap(&body, 12.0, w - 32.0);
-                let h = 86.0 + lines.len() as f32 * 16.0;
-                let r = ((self.width - w) * 0.5, (self.height - h) * 0.5, w, h);
-                gfx::fill(s, full, alpha(C(0xff000000), 0.35));
-                gfx::fill_round(s, r, 6.0, C(0xff1b2125));
-                gfx::stroke_round(s, r, 6.0, C(0xff3a454c), 1.0);
-                gfx::text(s, (r.0 + 16.0, r.1 + 10.0, w - 32.0, 20.0), &title, 13.0, C(0xffffffff), Align::Left);
-                for (i, line) in lines.iter().enumerate() {
-                    gfx::text(s, (r.0 + 16.0, r.1 + 38.0 + i as f32 * 16.0, w - 32.0, 16.0), line, 12.0, C(0xffd0d6da), Align::Left);
-                }
-                ui.button(s, (r.0 + w - 86.0, r.1 + h - 34.0, 70.0, 24.0), "OK", true, B_ALERT_OK, "");
-            }
-            if let Some(m) = &self.menu {
-                m.paint(s);
-            }
+            ui.button(s, (r.0 + w - 86.0, r.1 + h - 34.0, 70.0, 24.0), "OK", true, B_ALERT_OK, "");
+        }
+        if let Some(m) = &self.menu {
+            m.paint(s);
         }
         ui.regions
     }
@@ -393,23 +427,15 @@ impl OpenEqEditor {
         bar_key(s, ui, take_left(&mut k, 46.0), "Keys", self.keys_visible, acc, None, false, B_KEYS, "Show a piano keyboard. Click a key to set the selected band's frequency to that note. Key: K");
     }
 
-    fn paint_input(&self, s: &mut Scene, ui: &mut Ui, r: R) {
+    fn paint_input_static(&self, s: &mut Scene, ui: &mut Ui, r: R) {
         let p = ui.p;
-        let (meter, trim) = rail(s, ui, r, "IN", 36.0, B_INPUT_CLEAR, "Click to restart the highest input peak");
-        let maxp = self.sh().map(|sh| sh.input_max_peak.load()).unwrap_or(0.0);
-        s.clip_round(gfx::rect(meter), 2.0);
-        self.in_meter.paint(s, &p, meter, maxp, maxp >= 0.999);
-        s.pop_clip();
+        let (_, trim) = rail(s, ui, r, "IN", 36.0, B_INPUT_CLEAR, "Click to restart the highest input peak");
         ui.mini_value_pill(s, trim, g::INPUT_GAIN, "TRIM", Kind::Gain, p.output, true, "Input trim (-24 dB to +24 dB). Drag or double-click.");
     }
 
-    fn paint_output(&self, s: &mut Scene, ui: &mut Ui, r: R) {
+    fn paint_output_static(&self, s: &mut Scene, ui: &mut Ui, r: R) {
         let p = ui.p;
-        let (meter, mut foot) = rail(s, ui, r, "OUT", 64.0, B_OUTPUT_CLEAR, "Click to clear the clip light");
-        let (maxp, clipped) = self.sh().map(|sh| (sh.meter_max_peak.load(), sh.meter_clipped.load(Ordering::Relaxed))).unwrap_or((0.0, false));
-        s.clip_round(gfx::rect(meter), 2.0);
-        self.out_meter.paint(s, &p, meter, maxp, clipped);
-        s.pop_clip();
+        let (_, mut foot) = rail(s, ui, r, "OUT", 64.0, B_OUTPUT_CLEAR, "Click to clear the clip light");
         ui.mini_value_pill(s, take_top(&mut foot, 32.0), g::OUTPUT_GAIN, "OUT", Kind::Gain, p.output, true, "Master output gain (-24 dB to +24 dB). Drag or double-click.");
         take_top(&mut foot, 4.0);
         let v = |i: usize| self.v(i);
@@ -422,6 +448,17 @@ impl OpenEqEditor {
             || v(g::SIDE_GAIN).abs() > 0.1
             || v(g::DRIVE) > 0.001;
         bar_key(s, ui, foot, "I/O", self.io_open || custom, p.accent_primary, None, false, B_IO, "Master I/O: trim, output, auto gain, scale, width, pan, side and drive. Lit while any of them is in use. Key: I");
+    }
+
+    fn paint_meters(&self, s: &mut Scene, l: &Layout) {
+        let p = theme::get();
+        for (rail_rect, foot, meter, maxp, over) in [
+            (l.input_rail, 36.0, &self.in_meter, self.sh().map(|sh| sh.input_max_peak.load()).unwrap_or(0.0), false),
+            (l.output_rail, 64.0, &self.out_meter, self.sh().map(|sh| sh.meter_max_peak.load()).unwrap_or(0.0), self.sh().is_some_and(|sh| sh.meter_clipped.load(Ordering::Relaxed))),
+        ] {
+            let m = meter_area(rail_rect, foot);
+            meter.paint(s, &p, m, maxp, over);
+        }
     }
 
     fn paint_keys(&self, s: &mut Scene, r: R) {
@@ -446,13 +483,37 @@ impl OpenEqEditor {
                 gfx::fill(s, (x1, r.1, (x2 - x1).max(1.0), black_h), if hot { C(0xff1d9fc6) } else { C(0xff1b2226) });
             }
             if n % 12 == 0 {
-                let (x1, x2) = (note_x(n as f32 - 0.5), note_x(n as f32 + 0.5));
+                let x1 = note_x(n as f32 - 0.5);
+                let x2 = note_x(n as f32 + 11.5);
                 gfx::vline(s, x1.round(), r.1, r.1 + r.3, C(0x3335c6f0));
-                gfx::text(s, (x1 - 2.0, r.1 + r.3 - 14.0, x2 - x1 + 4.0, 12.0), &format!("C{}", n / 12 - 1), 8.5, C(0xff1b2226), Align::Centre);
+                let label = format!("C{}", n / 12 - 1);
+                if x2 - x1 >= gfx::text_width(&label, 8.5) {
+                    gfx::text(s, (x1, r.1 + r.3 - 14.0, x2 - x1, 12.0), &label, 8.5, C(0xff1b2226), Align::Left);
+                }
             }
         }
         gfx::hline(s, r.1, r.0, r.0 + r.2, C(0x55000000));
         let _ = brighter;
+    }
+
+    /// The logical regions of the dock whose text or meter moves on live audio ticks.
+    pub(super) fn chrome_live_rects(&self) -> Vec<R> {
+        let l = self.layout();
+        let ir = l.inspector;
+        let body = panels::inspector_body(ir);
+        let mut rects = Vec::new();
+        if self.tab == super::Tab::Dyn {
+            let hy = if self.inspector_open { ir.1 + panels::BAND_STRIP_H } else { ir.1 };
+            rects.push((ir.0 + ir.2 * 0.34, hy, ir.2 * 0.66, panels::HEADER_H));
+            if self.inspector_open {
+                rects.push((body.0, body.1, body.2, 28.0));
+            }
+        } else if self.tab == super::Tab::Split && self.inspector_open {
+            rects.push((body.0 + body.2 * 0.56, body.1, body.2 * 0.44, body.3));
+        } else {
+            rects.push((ir.0, ir.1, ir.2, ir.3));
+        }
+        rects
     }
 }
 
@@ -496,6 +557,15 @@ fn segmented(s: &mut Scene, ui: &mut Ui, r: R, keys: &[(&str, bool, bool, i32, &
         ui.add_button_region(k, id, tip);
     }
     gfx::stroke_round(s, r, 4.0, p.border_subtle, 1.0);
+}
+
+/// The meter part of a slim edge rail.
+fn meter_area(r: R, foot: f32) -> R {
+    let mut b = r;
+    take_top(&mut b, 16.0);
+    take_bottom(&mut b, foot);
+    let m = gfx::reduced(b, 0.0, 2.0);
+    (m.0 + ((m.2 - 26.0) * 0.5).max(0.0), m.1, m.2.min(26.0), m.3)
 }
 
 /// A slim edge rail: frame, title (a click clears the peak hold, as does the meter's readout) and
@@ -683,6 +753,30 @@ mod tests {
         let widest = pts.iter().map(|p| (p.x - 750.0).abs()).fold(0.0f32, f32::max);
         let expected = (500.0f32 * 500.0 - 384.0f32 * 384.0).sqrt();
         assert!((widest - expected).abs() < 1.0, "half width {widest}, expected {expected}");
+    }
+
+    #[test]
+    fn piano_key_octave_labels_are_never_truncated() {
+        let mut ed = OpenEqEditor::new(openplugin::core::editor::EditorHost::detached());
+        ed.width = 1100.0;
+        ed.height = 640.0;
+        ed.keys_visible = true;
+        let r = ed.layout().keys.expect("keys");
+        let mut s = Scene::new();
+        ed.paint_keys(&mut s, r);
+        let labels: Vec<(&str, f32)> = s
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                Cmd::Text { text, size, .. } => Some((text.as_str(), *size)),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.iter().any(|(t, _)| t.starts_with('C')));
+        for (label, size) in labels {
+            assert!(size >= 8.0, "octave label {label:?} drawn at {size} pt");
+            assert!(!label.contains("..."), "octave label truncated: {label:?}");
+        }
     }
 
     #[test]

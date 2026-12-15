@@ -135,6 +135,11 @@ fn scale() -> f32 {
     SCALE.with(|c| c.get())
 }
 
+/// Device pixels per point for the frame being painted, 0 outside a frame.
+pub fn current_scale() -> f32 {
+    scale()
+}
+
 /// Device box of a rounded clip where coverage is exactly 1, shrunk by one pixel.
 /// `sig` is mixed into the bake key so a different clip does not reuse the split.
 pub fn set_solid_clip(rect: Rect, radius: f32) {
@@ -945,7 +950,7 @@ mod tests {
         set_scale(0.0);
         let slow = paint(scale, |s| { s.stroke_poly(pts.clone(), Color(0xffff8040), 7.0, false); });
         set_scale(scale);
-        let fast = paint(scale, |s| { super::super::gfx::polyline(s, &pts, Color(0xffff8040), 7.0); });
+        let fast = paint(scale, |s| { super::stroke(s, &pts, Color(0xffff8040), 7.0); });
         set_scale(0.0);
         assert!(delta(&slow, &fast) <= 1, "scale {scale}");
         // A pixel with its neighbours fully opaque, or fully background, is not on the fringe
@@ -974,7 +979,7 @@ mod tests {
             assert_close(
                 scale,
                 |s| { s.stroke_poly(pts.clone(), Color(0x88ff8040), 6.0, false); },
-                |s| { super::super::gfx::polyline(s, &pts, Color(0x88ff8040), 6.0); },
+                |s| { super::stroke(s, &pts, Color(0x88ff8040), 6.0); },
             );
             assert_close(
                 scale,
@@ -984,7 +989,12 @@ mod tests {
                     poly.push(Point::new(pts[0].x, 90.0));
                     s.fill_poly(poly, Color(0x6635c6f0), Color(0x1035c6f0));
                 },
-                |s| { super::super::gfx::fill_under(s, &pts, 90.0, Color(0x6635c6f0), Color(0x1035c6f0)); },
+                |s| {
+                    let mut poly = pts.clone();
+                    poly.push(Point::new(pts[pts.len() - 1].x, 90.0));
+                    poly.push(Point::new(pts[0].x, 90.0));
+                    super::fill(s, &poly, Color(0x6635c6f0), Color(0x1035c6f0));
+                },
             );
             // The curve glow: one fill and four translucent strokes, stacked.
             assert_close(
@@ -999,9 +1009,12 @@ mod tests {
                     }
                 },
                 |s| {
-                    super::super::gfx::fill_under(s, &pts, 96.0, Color(0x40ffffff), Color(0x10ffffff));
+                    let mut poly = pts.clone();
+                    poly.push(Point::new(pts[pts.len() - 1].x, 96.0));
+                    poly.push(Point::new(pts[0].x, 96.0));
+                    super::fill(s, &poly, Color(0x40ffffff), Color(0x10ffffff));
                     for (col, w) in [(0x14ffffff, 16.0), (0x24ffffff, 10.0), (0x48ffffff, 5.0), (0xa0ffffff, 2.4)] {
-                        super::super::gfx::polyline(s, &pts, Color(col), w);
+                        super::stroke(s, &pts, Color(col), w);
                     }
                 },
             );
@@ -1044,15 +1057,18 @@ mod tests {
         scene.fill_rect(Rect::new(0.0, 0.0, 160.0, 100.0), Color(0xff204060), Color(0xff204060), true);
         scene.clip_round(clip, 8.0);
         let pts: Vec<_> = wave(80, 40.0, 16.0).into_iter().map(|p| Point::new(p.x + shift, p.y + shift * 0.5)).collect();
-        super::super::gfx::fill_under(&mut scene, &pts, 96.0, Color(0x6635c6f0), Color(0x1035c6f0));
-        super::super::gfx::polyline(&mut scene, &pts, Color(0x55ff8040), 10.0);
-        super::super::gfx::polyline(&mut scene, &pts, Color(0xe0ff8040), 2.0);
+        let mut poly = pts.clone();
+        poly.push(Point::new(pts[pts.len() - 1].x, 96.0));
+        poly.push(Point::new(pts[0].x, 96.0));
+        super::fill(&mut scene, &poly, Color(0x6635c6f0), Color(0x1035c6f0));
+        super::stroke(&mut scene, &pts, Color(0x55ff8040), 10.0);
+        super::stroke(&mut scene, &pts, Color(0xe0ff8040), 2.0);
         let corner = [
             Point::new(clip.x - 4.0 + shift, clip.y + 3.0),
             Point::new(clip.x + 14.0 + shift, clip.y + 1.0),
             Point::new(clip.x + 8.0 + shift, clip.y + 18.0),
         ];
-        super::super::gfx::polyline(&mut scene, &corner, Color(0xffffcc00), 2.0);
+        super::stroke(&mut scene, &corner, Color(0xffffcc00), 2.0);
         let (ox, oy) = ((79.0 * scale).round() as i64, (46.0 * scale).round() as i64);
         let inside = std::sync::Arc::new(Image::new(2, 2, vec![0x80ff00ff; 4]));
         scene.image(&inside, Rect::new(ox as f32 / scale, oy as f32 / scale, 2.0 / scale, 2.0 / scale), 0.5);

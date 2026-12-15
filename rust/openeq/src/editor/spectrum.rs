@@ -9,9 +9,10 @@ use crate::dsp::fft::{Cf, Fft};
 use crate::dsp::resonance::DISPLAY_BANDS;
 use crate::shared::Shared;
 use openplugin::dri::goodlookindri::color::Color as C;
-use openplugin::dri::goodlookindri::scene::{Point, Scene};
+use openplugin::dri::goodlookindri::scene::{Image, Point, Rect, Scene};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::Arc;
 
 const MIN_FREQ: f32 = 20.0;
 const MAX_FREQ: f32 = 20000.0;
@@ -109,6 +110,21 @@ struct PathGeom {
     points: Vec<PathGeomPoint>,
 }
 
+#[derive(Default)]
+struct SpectroCache {
+    img: Option<Arc<Image>>,
+    buf: Vec<u32>,
+    row: Vec<u32>,
+    cols: Vec<u16>,
+    pw: usize,
+    ph: usize,
+    x0: i64,
+    y0: i64,
+    scale_bits: u32,
+    version: u64,
+    count: usize,
+}
+
 pub struct Analyzer {
     fft: Fft,
     window: Vec<f32>,
@@ -132,6 +148,8 @@ pub struct Analyzer {
     terrain: Vec<f32>,
     terrain_write: usize,
     terrain_tick: i64,
+    spectro_version: u64,
+    spectro_cache: SpectroCache,
     path_geom: RefCell<Option<PathGeom>>,
 }
 
@@ -163,6 +181,8 @@ impl Default for Analyzer {
             terrain: vec![0.0; TERRAIN_COLUMNS * SPECTRO_ROWS],
             terrain_write: 0,
             terrain_tick: 0,
+            spectro_version: 0,
+            spectro_cache: SpectroCache::default(),
             path_geom: RefCell::new(None),
         }
     }
@@ -302,6 +322,7 @@ impl Analyzer {
             self.terrain_write = (self.terrain_write + 1) % SPECTRO_ROWS;
             self.terrain_tick += 1;
             self.spectro_count = (self.spectro_count + 1).min(SPECTRO_ROWS);
+            self.spectro_version = self.spectro_version.wrapping_add(1);
         }
         // A scrolling waterfall or spectrogram changes every tick. A line plot changes only
         // when a displayed bin's bits change, so a settled trace does not ask for a repaint.
@@ -398,7 +419,7 @@ impl Analyzer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn paint(&self, s: &mut Scene, r: R, sh: &Shared, source: i32, sample_rate: f32, tilt: f32, centre: f32) {
+    pub fn paint(&mut self, s: &mut Scene, r: R, sh: &Shared, source: i32, sample_rate: f32, tilt: f32, centre: f32) {
         let p = theme::get();
         match source {
             3 => return self.paint_waterfall(s, r),
@@ -417,11 +438,13 @@ impl Analyzer {
         if two {
             for (mags, col) in [(&self.tonal, p.split_tonal), (&self.trans, p.split_trans)] {
                 let path = self.path(mags, r, sample_rate, tilt, centre);
-                gfx::fill_under(s, &path, bottom, alpha(col, 0.34), alpha(col, 0.02));
-                gfx::polyline(s, &path, alpha(col, 0.16), 5.0);
-                gfx::polyline(s, &path, alpha(col, 0.85), 1.5);
+                if !gfx::curve_fill_strokes(s, &path, bottom, alpha(col, 0.34), alpha(col, 0.02), &[(alpha(col, 0.16), 5.0), (alpha(col, 0.85), 1.5)]) {
+                    gfx::fill_under(s, &path, bottom, alpha(col, 0.34), alpha(col, 0.02));
+                    gfx::polyline(s, &path, alpha(col, 0.16), 5.0);
+                    gfx::polyline(s, &path, alpha(col, 0.85), 1.5);
+                }
             }
-        } else {
+        } else if !gfx::curve_fill_strokes(s, &main_path, bottom, alpha(c(0xff35c6f0), 0.30), alpha(c(0xff35c6f0), 0.015), &[(alpha(c(0xff35c6f0), 0.14), 6.0), (p.post_spectrum, 1.8)]) {
             gfx::fill_under(s, &main_path, bottom, alpha(c(0xff35c6f0), 0.30), alpha(c(0xff35c6f0), 0.015));
             gfx::polyline(s, &main_path, alpha(c(0xff35c6f0), 0.14), 6.0);
             gfx::polyline(s, &main_path, p.post_spectrum, 1.8);
@@ -459,18 +482,19 @@ impl Analyzer {
         if sh.spectral_active.load(Ordering::Relaxed) {
             let top = r.1;
             let px_per_db = r.3 * 0.018;
-            let mut cut = vec![Point::new(r.0, top)];
+            let mut cut = Vec::with_capacity(DISPLAY_BANDS);
             let mut deepest = 0.0f32;
             for b in 0..DISPLAY_BANDS {
                 let db = sh.reduction.get(b);
                 deepest = deepest.max(db);
                 cut.push(Point::new(r.0 + r.2 * b as f32 / (DISPLAY_BANDS - 1) as f32, top + db.min(24.0) * px_per_db));
             }
-            cut.push(Point::new(r.0 + r.2, top));
             let col = c(0xffb58cff);
-            gfx::fill_polygon(s, &cut, alpha(col, 0.10), alpha(col, 0.55));
-            // Only the hanging edge: the top of the curtain is the top of the plot.
-            gfx::polyline(s, &cut[1..cut.len() - 1], alpha(col, 0.9), 1.2);
+            if !gfx::curve_fill_strokes(s, &cut, top, alpha(col, 0.10), alpha(col, 0.55), &[(alpha(col, 0.9), 1.2)]) {
+                gfx::fill_under(s, &cut, top, alpha(col, 0.10), alpha(col, 0.55));
+                // Only the hanging edge: the top of the curtain is the top of the plot.
+                gfx::polyline(s, &cut, alpha(col, 0.9), 1.2);
+            }
             if deepest > 0.2 {
                 super::graph::readout(s, r, tag_x, tag_y + 16.0 * tags.len() as f32, 0.0, &format!("-{:.1} dB", deepest), 9.5, theme::accent_text(col, 0.2));
             }
@@ -485,9 +509,12 @@ impl Analyzer {
 
     fn paint_waterfall(&self, s: &mut Scene, r: R) {
         let p = theme::get();
-        gfx::fill(s, r, p.graph_background);
         if self.waterfall_count == 0 {
             return Self::waiting(s, r);
+        }
+        let sc = super::path_raster::current_scale();
+        if !(sc > 0.0) {
+            return;
         }
         let floor = -display_settings().range_db;
         let front_base = r.1 + r.3 - r.3 * 0.30;
@@ -500,9 +527,36 @@ impl Analyzer {
             (r.0 + r.2 * 0.5 - width * 0.5, width, front_base + (back_base - front_base) * depth, front_h * scale)
         };
         let age_t = |age: usize| age as f32 / (WATERFALL_DEPTH - 1) as f32;
-        let (fl, fw, fb, _) = geometry(0.0);
-        let (bl, bw, bb, _) = geometry(1.0);
-        s.fill_poly(vec![Point::new(fl, fb), Point::new(fl + fw, fb), Point::new(bl + bw, bb), Point::new(bl, bb)], alpha(c(0xff38bdf8), 0.015), alpha(c(0xff38bdf8), 0.07));
+        let green = c(0xff34e0a1);
+        let blue = c(0xff1e4fd8);
+        let mut layers: Vec<RidgeLayer> = Vec::with_capacity(self.waterfall_count);
+        let mut newest: Vec<Point> = Vec::new();
+        for age in 0..self.waterfall_count {
+            let idx = (self.waterfall_write + 2 * WATERFALL_DEPTH - 1 - age) % WATERFALL_DEPTH;
+            let sl = &self.waterfall[idx];
+            let (left, width, base, height) = geometry(age_t(age));
+            let mut pts = Vec::with_capacity(WATERFALL_COLUMNS);
+            let mut logical = if age == 0 { Vec::with_capacity(WATERFALL_COLUMNS) } else { Vec::new() };
+            let mut ymin = f32::MAX;
+            for (i, m) in sl.iter().enumerate() {
+                let x = left + width * i as f32 / (WATERFALL_COLUMNS - 1) as f32;
+                let norm = ((m - floor) / (MAX_DB - floor)).clamp(0.0, 1.0);
+                let y = base - height * norm;
+                ymin = ymin.min(y);
+                pts.push(Point::new(x * sc, y * sc));
+                if age == 0 {
+                    logical.push(Point::new(x, y));
+                }
+            }
+            let fade = 1.0 - 0.80 * age_t(age);
+            let a = if age == 0 { 0.42 } else { 0.20 } * fade;
+            let lut = ridge_lut(alpha(green, a), alpha(blue, a * 0.55));
+            layers.push(RidgeLayer { pts, base: base * sc, ymin: ymin * sc, lut });
+            if age == 0 {
+                newest = logical;
+            }
+        }
+        render_ridges(s, r, &layers, sc);
         let seconds = WATERFALL_DEPTH as f32 / 30.0;
         let mut sec = 0.5;
         while sec < seconds {
@@ -514,33 +568,23 @@ impl Analyzer {
             }
             sec += 0.5;
         }
-        for age in (0..self.waterfall_count).rev() {
-            let idx = (self.waterfall_write + 2 * WATERFALL_DEPTH - 1 - age) % WATERFALL_DEPTH;
-            let sl = &self.waterfall[idx];
-            let (left, width, base, height) = geometry(age_t(age));
-            let fade = 1.0 - 0.80 * age_t(age);
-            let mut line = Vec::with_capacity(WATERFALL_COLUMNS);
-            for (i, m) in sl.iter().enumerate() {
-                let x = left + width * i as f32 / (WATERFALL_COLUMNS - 1) as f32;
-                let norm = ((m - floor) / (MAX_DB - floor)).clamp(0.0, 1.0);
-                line.push(Point::new(x, base - height * norm));
-            }
-            let mut fill = vec![Point::new(left, base)];
-            fill.extend_from_slice(&line);
-            fill.push(Point::new(left + width, base));
-            s.fill_poly(fill.clone(), p.graph_background, p.graph_background);
-            let a = if age == 0 { 0.42 } else { 0.20 } * fade;
-            s.fill_poly(fill, alpha(c(0xff34e0a1), a), alpha(c(0xff1e4fd8), a * 0.55));
-            if age == 0 {
-                gfx::polyline(s, &line, alpha(c(0xff34e0a1), 0.30), 4.5);
-                gfx::polyline(s, &line, c(0xff34e0a1), 1.8);
-            } else {
-                gfx::polyline(s, &line, alpha(c(0xff22b8f0), 0.75 * fade), 1.0);
-            }
+        if !newest.is_empty() {
+            gfx::polyline(s, &newest, alpha(green, 0.30), 4.5);
+            gfx::polyline(s, &newest, green, 1.8);
         }
         gfx::line(s, r.0, front_base, r.0 + r.2, front_base, alpha(c(0xffffffff), 0.22), 1.0);
         gfx::text(s, (r.0 + r.2 - 40.0, front_base + 3.0, 34.0, 12.0), "now", 9.0, c(0xff8a949b), Align::Right);
         let rng = display_settings().range_db;
+        let mut min_y = f32::MAX;
+        let mut max_y = f32::MIN;
+        for k in 0..=3 {
+            let db = -(rng / 3.0) * k as f32;
+            let y = front_base - front_h * ((db - floor) / (MAX_DB - floor));
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        let plate = (r.0 + r.2 - 48.0, min_y - 6.0, 44.0, (max_y - min_y) + 12.0);
+        gfx::fill_round(s, plate, 4.0, p.graph_background);
         for k in 0..=3 {
             let db = -(rng / 3.0) * k as f32;
             let y = front_base - front_h * ((db - floor) / (MAX_DB - floor));
@@ -548,31 +592,25 @@ impl Analyzer {
         }
     }
 
-    fn paint_spectrogram(&self, s: &mut Scene, r: R) {
-        let p = theme::get();
-        gfx::fill(s, r, p.graph_background);
+    fn paint_spectrogram(&mut self, s: &mut Scene, r: R) {
         if self.spectro_count == 0 {
             return Self::waiting(s, r);
         }
-        // One rectangle per cell is too many: rows are drawn as horizontal runs of equal colour.
-        let rows = SPECTRO_ROWS;
-        let row_h = r.3 / rows as f32;
-        let col_w = r.2 / SPECTRO_COLUMNS as f32;
-        for (ri, row) in self.spectro.iter().enumerate().take(self.spectro_count) {
-            let y = r.1 + ri as f32 * row_h;
-            let mut start = 0;
-            while start < SPECTRO_COLUMNS {
-                let q = (row[start] * 24.0) as i32;
-                let mut end = start + 1;
-                while end < SPECTRO_COLUMNS && (row[end] * 24.0) as i32 == q {
-                    end += 1;
-                }
-                let col = mul_alpha(spectrogram_colour(row[start]), 0.88);
-                if col.a() > 3 {
-                    gfx::fill(s, (r.0 + start as f32 * col_w, y, (end - start) as f32 * col_w + 0.5, row_h + 0.5), col);
-                }
-                start = end;
-            }
+        let sc = super::path_raster::current_scale();
+        if !(sc > 0.0) {
+            return;
+        }
+        let x0 = (r.0 * sc).round() as i64;
+        let y0 = (r.1 * sc).round() as i64;
+        let x1 = ((r.0 + r.2) * sc).round() as i64;
+        let y1 = ((r.1 + r.3) * sc).round() as i64;
+        let (pw, ph) = ((x1 - x0).max(0) as usize, (y1 - y0).max(0) as usize);
+        if pw == 0 || ph == 0 {
+            return;
+        }
+        let img = self.spectro_cache.sync(&self.spectro, self.spectro_count, self.spectro_version, pw, ph, x0, y0, sc);
+        if let Some(img) = img {
+            s.image(&img, Rect::new(x0 as f32 / sc, y0 as f32 / sc, pw as f32 / sc, ph as f32 / sc), 1.0);
         }
         let seconds = SPECTRO_ROWS as f32 / 30.0;
         let mut sec = 1.0;
@@ -585,10 +623,12 @@ impl Analyzer {
     }
 
     fn paint_spectrogram_3d(&self, s: &mut Scene, r: R) {
-        let p = theme::get();
-        gfx::fill(s, r, p.graph_background);
         if self.spectro_count == 0 {
             return Self::waiting(s, r);
+        }
+        let sc = super::path_raster::current_scale();
+        if !(sc > 0.0) {
+            return;
         }
         let front_base = r.1 + r.3 - r.3 * 0.30;
         let back_base = r.1 + r.3 * 0.26;
@@ -599,8 +639,40 @@ impl Analyzer {
             let width = r.2 * scale;
             (r.0 + r.2 * 0.5 - width * 0.5, width, front_base + (back_base - front_base) * depth, front_h * scale)
         };
-        let (bl, bw, bb, _) = geometry(1.0);
-        s.fill_poly(vec![Point::new(r.0, front_base), Point::new(r.0 + r.2, front_base), Point::new(bl + bw, bb), Point::new(bl, bb)], alpha(c(0xff1a3fb0), 0.03), alpha(c(0xff1a3fb0), 0.16));
+        let mut layers: Vec<RidgeLayer> = Vec::with_capacity(self.spectro_count / 2 + 1);
+        let mut newest: Vec<Point> = Vec::new();
+        for age in 0..self.spectro_count {
+            if age != 0 && ((self.terrain_tick - 1 - age as i64) & 1) != 0 {
+                continue;
+            }
+            let ring = ((self.terrain_write as i64 - 1 - age as i64).rem_euclid(SPECTRO_ROWS as i64)) as usize;
+            let levels = &self.terrain[ring * TERRAIN_COLUMNS..(ring + 1) * TERRAIN_COLUMNS];
+            let t = age as f32 / SPECTRO_ROWS as f32;
+            let (left, width, base, height) = geometry(t);
+            let shade = 1.0 - 0.55 * t;
+            let mut pts = Vec::with_capacity(TERRAIN_COLUMNS);
+            let mut logical = if age == 0 { Vec::with_capacity(TERRAIN_COLUMNS) } else { Vec::new() };
+            let mut peak = 0.0f32;
+            let mut ymin = f32::MAX;
+            for (ci, lv) in levels.iter().enumerate() {
+                peak = peak.max(*lv);
+                let x = left + width * ci as f32 / (TERRAIN_COLUMNS - 1) as f32;
+                let y = base - height * lv;
+                ymin = ymin.min(y);
+                pts.push(Point::new(x * sc, y * sc));
+                if age == 0 {
+                    logical.push(Point::new(x, y));
+                }
+            }
+            let top = darken(spectrogram_colour(peak.max(0.4)), shade);
+            let bottom = alpha(darken(spectrogram_colour(0.18), shade), 0.35);
+            let lut = ridge_lut(top, bottom);
+            layers.push(RidgeLayer { pts, base: base * sc, ymin: ymin * sc, lut });
+            if age == 0 {
+                newest = logical;
+            }
+        }
+        render_ridges(s, r, &layers, sc);
         let seconds = SPECTRO_ROWS as f32 / 30.0;
         let mut sec = 1.0;
         while sec < seconds {
@@ -612,37 +684,265 @@ impl Analyzer {
             }
             sec += 1.0;
         }
-        for age in (0..self.spectro_count).rev() {
-            if age != 0 && ((self.terrain_tick - 1 - age as i64) & 1) != 0 {
-                continue;
-            }
-            let ring = ((self.terrain_write as i64 - 1 - age as i64).rem_euclid(SPECTRO_ROWS as i64)) as usize;
-            let levels = &self.terrain[ring * TERRAIN_COLUMNS..(ring + 1) * TERRAIN_COLUMNS];
-            let t = age as f32 / SPECTRO_ROWS as f32;
-            let (left, width, base, height) = geometry(t);
-            let shade = 1.0 - 0.55 * t;
-            let mut ridge = Vec::with_capacity(TERRAIN_COLUMNS);
-            let mut peak = 0.0f32;
-            for (ci, lv) in levels.iter().enumerate() {
-                ridge.push(Point::new(left + width * ci as f32 / (TERRAIN_COLUMNS - 1) as f32, base - height * lv));
-                peak = peak.max(*lv);
-            }
-            let mut fill = vec![Point::new(left, base)];
-            fill.extend_from_slice(&ridge);
-            fill.push(Point::new(left + width, base));
-            s.fill_poly(fill.clone(), p.graph_background, p.graph_background);
-            let top = darken(spectrogram_colour(peak.max(0.4)), shade);
-            s.fill_poly(fill, top, alpha(darken(spectrogram_colour(0.18), shade), 0.35));
-            if age == 0 {
-                gfx::polyline(&mut *s, &ridge, alpha(spectrogram_colour(0.8), 0.5), 4.0);
-                gfx::polyline(s, &ridge, alpha(c(0xffffffff), 0.9), 1.4);
-            } else {
-                gfx::polyline(s, &ridge, alpha(c(0xff000000), 0.28), 1.6);
-                gfx::polyline(s, &ridge, alpha(c(0xffffffff), 0.10 * shade), 0.6);
-            }
+        if !newest.is_empty() {
+            gfx::polyline(s, &newest, alpha(spectrogram_colour(0.8), 0.5), 4.0);
+            gfx::polyline(s, &newest, alpha(c(0xffffffff), 0.9), 1.4);
         }
         gfx::line(s, r.0, front_base, r.0 + r.2, front_base, alpha(c(0xffffffff), 0.22), 1.0);
         gfx::text(s, (r.0 + r.2 - 40.0, front_base + 3.0, 34.0, 12.0), "now", 9.0, c(0xff8a949b), Align::Right);
+    }
+}
+
+struct RidgeLayer {
+    pts: Vec<Point>,
+    base: f32,
+    ymin: f32,
+    lut: [u32; 256],
+}
+
+fn over_bg(bg: C, col: C) -> u32 {
+    let a = col.alpha_f();
+    let ch = |s: u8, d: u8| (d as f32 * (1.0 - a) + s as f32 * a).round() as u32;
+    0xff00_0000 | (ch(col.r(), bg.r()) << 16) | (ch(col.g(), bg.g()) << 8) | ch(col.b(), bg.b())
+}
+
+fn ridge_lut(top: C, bottom: C) -> [u32; 256] {
+    let mut lut = [0u32; 256];
+    for (i, e) in lut.iter_mut().enumerate() {
+        let col = top.mix(bottom, i as f32 / 255.0);
+        let a = col.alpha_f();
+        let pa = (a * 255.0).round() as u32;
+        let ch = |v: u8| (v as f32 * a).round() as u32;
+        *e = (pa << 24) | (ch(col.r()) << 16) | (ch(col.g()) << 8) | ch(col.b());
+    }
+    lut
+}
+
+fn scale_premul(p: u32, cov: f32) -> u32 {
+    let ch = |sh: u32| (((p >> sh) & 255) as f32 * cov).round().min(255.0) as u32;
+    (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+fn add_covered(v: &mut Vec<(i64, i64)>, a: i64, b: i64) {
+    if b <= a {
+        return;
+    }
+    let mut i = 0;
+    while i < v.len() && v[i].1 < a {
+        i += 1;
+    }
+    let mut j = i;
+    let (mut na, mut nb) = (a, b);
+    while j < v.len() && v[j].0 <= nb {
+        na = na.min(v[j].0);
+        nb = nb.max(v[j].1);
+        j += 1;
+    }
+    if j > i {
+        v.drain(i..j);
+    }
+    v.insert(i, (na, nb));
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_ridges(s: &mut Scene, r: R, layers: &[RidgeLayer], scale: f32) {
+    if layers.is_empty() {
+        return;
+    }
+    let x0 = (r.0 * scale).round() as i64;
+    let x1 = ((r.0 + r.2) * scale).round() as i64;
+    let plot_top = (r.1 * scale).round() as i64;
+    let plot_bot = ((r.1 + r.3) * scale).round() as i64;
+    let mut top = plot_bot;
+    let mut bottom = plot_top;
+    for l in layers {
+        top = top.min(l.ymin.floor() as i64);
+        bottom = bottom.max(l.base.ceil() as i64);
+    }
+    top = top.max(plot_top);
+    bottom = bottom.min(plot_bot);
+    let w = (x1 - x0).max(0) as usize;
+    let h = (bottom - top).max(0) as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let mut arc = gfx::zeroed_pixel_arc(w * h);
+    let px = std::sync::Arc::get_mut(&mut arc).expect("unique");
+    let geoms: Vec<(i64, i64)> = layers
+        .iter()
+        .map(|l| {
+            let width = (l.pts[l.pts.len() - 1].x - l.pts[0].x).max(1e-3);
+            let inv_d = 1.0 / (width + (l.base - l.ymin).max(0.0) + 1e-3);
+            let scale_s = inv_d * 255.0;
+            ((scale_s * 65536.0) as i64, (-(l.pts[0].x + l.ymin) * scale_s * 65536.0 + 32768.0) as i64)
+        })
+        .collect();
+    let mut covered: Vec<(i64, i64)> = Vec::new();
+    for xi in 0..w {
+        let xabs = x0 + xi as i64;
+        let xc = xabs as f32 + 0.5;
+        covered.clear();
+        for (li, l) in layers.iter().enumerate() {
+            let n = l.pts.len();
+            if n < 2 {
+                continue;
+            }
+            let lx0 = l.pts[0].x;
+            let lx1 = l.pts[n - 1].x;
+            if xc < lx0 - 0.5 || xc > lx1 + 0.5 {
+                break;
+            }
+            let u = ((xc - lx0) / (lx1 - lx0).max(1e-6)).clamp(0.0, 1.0);
+            let f = u * (n - 1) as f32;
+            let i0 = (f.floor() as usize).min(n - 2);
+            let ft = f - i0 as f32;
+            let yc = l.pts[i0].y + (l.pts[i0 + 1].y - l.pts[i0].y) * ft;
+            let lo = yc.min(l.base);
+            let hi = yc.max(l.base);
+            let r0 = (lo.floor() as i64).max(top);
+            let r1 = (hi.ceil() as i64).min(bottom);
+            if r1 <= r0 {
+                continue;
+            }
+            let (sq, cq) = geoms[li];
+            let mut cur = r0;
+            for &(ca, cb) in &covered {
+                if cb <= cur {
+                    continue;
+                }
+                if ca >= r1 {
+                    break;
+                }
+                if ca > cur {
+                    paint_ridge_rows(px, w, top, xi, cur, ca.min(r1), lo, hi, xabs, sq, cq, l);
+                }
+                cur = cur.max(cb);
+                if cur >= r1 {
+                    break;
+                }
+            }
+            if cur < r1 {
+                paint_ridge_rows(px, w, top, xi, cur, r1, lo, hi, xabs, sq, cq, l);
+            }
+            add_covered(&mut covered, r0, r1);
+        }
+    }
+    gfx::clip_image_corners(px, w, h, x0, top);
+    gfx::emit_image_tiles(s, &arc, w, h, x0, top, scale);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_ridge_rows(px: &mut [u32], w: usize, top: i64, xi: usize, a: i64, b: i64, lo: f32, hi: f32, xabs: i64, sq: i64, cq: i64, l: &RidgeLayer) {
+    let mut q = (xabs + a + 1) * sq + cq;
+    for ar in a..b {
+        let qrow = q;
+        q += sq;
+        let col = l.lut[((qrow >> 16).clamp(0, 255)) as usize];
+        let p = if ar == a || ar == b - 1 {
+            let cov = (hi.min((ar + 1) as f32) - lo.max(ar as f32)).clamp(0.0, 1.0);
+            if cov >= 0.999 { col } else { scale_premul(col, cov) }
+        } else {
+            col
+        };
+        px[(ar - top) as usize * w + xi] = p;
+    }
+}
+
+impl SpectroCache {
+    #[allow(clippy::too_many_arguments)]
+    fn sync(&mut self, spectro: &[[f32; SPECTRO_COLUMNS]], count: usize, version: u64, pw: usize, ph: usize, x0: i64, y0: i64, scale: f32) -> Option<Arc<Image>> {
+        let bg = theme::get().graph_background;
+        let bg_u32 = over_bg(bg, bg);
+        let geom = self.pw == pw && self.ph == ph && self.x0 == x0 && self.y0 == y0 && self.scale_bits == scale.to_bits();
+        if geom && self.version == version && self.img.is_some() {
+            return self.img.clone();
+        }
+        if !geom {
+            self.cols.clear();
+            self.cols.reserve(pw);
+            for x in 0..pw {
+                let col = (((x as f32 + 0.5) / pw as f32 * SPECTRO_COLUMNS as f32).floor() as usize).min(SPECTRO_COLUMNS - 1);
+                self.cols.push(col as u16);
+            }
+            self.buf.clear();
+            self.buf.resize(pw * ph, bg_u32);
+            self.row.resize(pw, bg_u32);
+            self.pw = pw;
+            self.ph = ph;
+            self.x0 = x0;
+            self.y0 = y0;
+            self.scale_bits = scale.to_bits();
+            self.count = 0;
+            self.version = version.wrapping_sub(1);
+        }
+        let band = |age: usize| {
+            let start = (age * ph).div_ceil(SPECTRO_ROWS);
+            let end = ((age + 1) * ph).div_ceil(SPECTRO_ROWS);
+            (start.min(ph), end.min(ph))
+        };
+        let new_count = count.min(SPECTRO_ROWS);
+        let full = self.count == 0 || version != self.version.wrapping_add(1) || new_count < self.count;
+        let fill_row = |row: &[f32; SPECTRO_COLUMNS], cols: &[u16], out: &mut [u32]| {
+            let mut pal = [bg_u32; 25];
+            for (q, p) in pal.iter_mut().enumerate() {
+                let v = q as f32 / 24.0;
+                let col = mul_alpha(spectrogram_colour(v), 0.88);
+                if col.a() > 3 {
+                    *p = over_bg(bg, col);
+                }
+            }
+            for (x, o) in out.iter_mut().enumerate() {
+                let q = ((row[cols[x] as usize] * 24.0) as i32).clamp(0, 24) as usize;
+                *o = pal[q];
+            }
+        };
+        if full {
+            self.buf.fill(bg_u32);
+            for age in 0..new_count {
+                fill_row(&spectro[age], &self.cols, &mut self.row);
+                let (a, b) = band(age);
+                for y in a..b {
+                    self.buf[y * pw..(y + 1) * pw].copy_from_slice(&self.row);
+                }
+            }
+            self.count = new_count;
+        } else {
+            let old_count = self.count;
+            let mut row = std::mem::take(&mut self.row);
+            fill_row(&spectro[0], &self.cols, &mut row);
+            for age in (1..new_count).rev() {
+                let src_age = age - 1;
+                if src_age >= old_count {
+                    continue;
+                }
+                let (sa, _) = band(src_age);
+                let (ta, tb) = band(age);
+                if ta >= tb {
+                    continue;
+                }
+                let src_row = sa.min(ph - 1);
+                let split = ta * pw;
+                let (upper, lower) = self.buf.split_at_mut(split);
+                let src = &upper[src_row * pw..src_row * pw + pw];
+                for y in ta..tb {
+                    lower[(y - ta) * pw..(y - ta + 1) * pw].copy_from_slice(src);
+                }
+            }
+            let (ta, tb) = band(0);
+            for y in ta..tb {
+                self.buf[y * pw..(y + 1) * pw].copy_from_slice(&row);
+            }
+            self.row = row;
+            self.count = new_count;
+        }
+        self.version = version;
+        let mut px: Arc<[u32]> = Arc::from(self.buf.as_slice());
+        if let Some(slice) = Arc::get_mut(&mut px) {
+            gfx::clip_image_corners(slice, pw, ph, x0, y0);
+        }
+        let img = Arc::new(Image::new(pw as u32, ph as u32, px));
+        self.img = Some(img.clone());
+        Some(img)
     }
 }
 

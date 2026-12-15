@@ -58,6 +58,11 @@ pub fn y_to_db(y: f32, h: f32) -> f32 {
     mx - t * (mx - mn)
 }
 
+fn whole_number(v: f32) -> f32 {
+    let r = v.round();
+    if r == 0.0 { 0.0 } else { r }
+}
+
 fn to_db(m: f64) -> f32 {
     if m > 0.0 && m.is_finite() {
         (20.0 * m.log10()) as f32
@@ -162,7 +167,6 @@ pub struct Graph {
     curve_primed: bool,
     right_shown: bool,
     split_shown: bool,
-    last_node_step: Option<Instant>,
     last_curve_step: Option<Instant>,
     pub moving: bool,
     pub value_band: Option<usize>,
@@ -200,7 +204,6 @@ impl Default for Graph {
             curve_primed: false,
             right_shown: false,
             split_shown: false,
-            last_node_step: None,
             last_curve_step: None,
             moving: false,
             value_band: None,
@@ -236,10 +239,8 @@ impl Graph {
     }
 
     /// Eases nodes toward their values (60 ms) unless one is being dragged.
-    pub fn step_motion(&mut self) {
-        let now = Instant::now();
-        let dt = self.last_node_step.map(|t| now.duration_since(t).as_secs_f32().clamp(0.0, 0.1)).unwrap_or(0.0);
-        self.last_node_step = Some(now);
+    pub fn step_motion(&mut self, dt: f32) {
+        let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
         let snap = self.drag_active();
         let ease = 1.0 - (-dt / 0.06).exp();
         let ease_state = 1.0 - (-dt / 0.08).exp();
@@ -415,6 +416,24 @@ impl Graph {
         }
     }
 
+    /// The combined response fill sits in the cached chassis layer when no bands are split.
+    pub fn paint_response_fill(&mut self, s: &mut Scene, ctx: &dyn Ctx, snap: &GraphSnapshot) {
+        if rm::has_mixed_routing(snap) || rm::has_split_bands(snap) {
+            return;
+        }
+        let p = theme::get();
+        let (ox, oy, w, h) = self.rect;
+        let mut response = Vec::with_capacity(CURVE_POINTS + 1);
+        for i in 0..=CURVE_POINTS {
+            let x = w * i as f32 / CURVE_POINTS as f32;
+            let f = x_to_frequency(x, w) as f64;
+            let db = to_db(rm::total_magnitude(snap, f) as f64);
+            response.push(Point::new(ox + x, oy + db_to_y(db, h)));
+        }
+        let _ = ctx;
+        gfx::fill_under(s, &response, oy + h, alpha(p.curve, 0.25), alpha(p.curve, 0.03));
+    }
+
     #[allow(clippy::too_many_lines)]
     pub fn paint(&mut self, s: &mut Scene, ctx: &dyn Ctx, snap: &GraphSnapshot) {
         let p = theme::get();
@@ -432,7 +451,7 @@ impl Graph {
                     continue;
                 }
                 let a = if step == 1 { 0.16 } else if step == 2 || step == 5 { 0.07 } else { 0.03 };
-                gfx::vline(s, ox + frequency_to_x(f, w).floor(), oy, oy + h, alpha(grid, a));
+                gfx::grid_vline(s, ox + frequency_to_x(f, w).floor(), oy, oy + h, alpha(grid, a));
             }
             decade *= 10.0;
         }
@@ -440,11 +459,11 @@ impl Graph {
         let mut k = 1;
         while k as f32 * step < range_db() - 0.01 {
             for sgn in [1.0, -1.0] {
-                gfx::hline(s, oy + db_to_y(sgn * k as f32 * step, h).floor(), ox, ox + w, alpha(grid, 0.07));
+                gfx::grid_hline(s, ox, ox + w, oy + db_to_y(sgn * k as f32 * step, h).floor(), alpha(grid, 0.07));
             }
             k += 1;
         }
-        gfx::hline(s, oy + db_to_y(0.0, h).floor(), ox, ox + w, alpha(grid, 0.26));
+        gfx::grid_hline(s, ox, ox + w, oy + db_to_y(0.0, h).floor(), alpha(grid, 0.26));
         let label = alpha(grid, 0.6);
         for f in [20.0f32, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0] {
             let x = frequency_to_x(f, w);
@@ -536,10 +555,14 @@ impl Graph {
         let tonal_dim = if solo == 1 { 0.3 } else { 1.0 };
         if has_split {
             for (path, col, dim) in [(&tail, p.split_tonal, tonal_dim), (&trans, p.split_trans, trans_dim)] {
-                gfx::fill_under(s, path, anchor, alpha(col, 0.42 * dim), alpha(col, 0.07 * dim));
+                let strokes = [(alpha(col, 0.20 * dim), 5.0), (alpha(col, dim), 2.0)];
+                if !gfx::curve_fill_strokes(s, path, anchor, alpha(col, 0.42 * dim), alpha(col, 0.07 * dim), &strokes) {
+                    gfx::fill_under(s, path, anchor, alpha(col, 0.42 * dim), alpha(col, 0.07 * dim));
+                    for &(sc, w) in &strokes {
+                        gfx::polyline(s, path, sc, w);
+                    }
+                }
             }
-        } else {
-            gfx::fill_under(s, &response, oy + h, alpha(p.curve, 0.25), alpha(p.curve, 0.03));
         }
         for (i, band) in snap.bands.iter().enumerate() {
             if !band.audible || band.stage_count == 0 || rm::is_all_pass(band.ty) {
@@ -567,14 +590,12 @@ impl Graph {
                 path.push(pt(x, db_to_y(if m > 1.0e-9 { to_db(m) } else { -range_db() }, h)));
             }
             let col = theme::band_colour(i);
-            gfx::fill_under(s, &path, anchor, alpha(col, 0.10), alpha(col, 0.10));
-            gfx::polyline(s, &path, alpha(col, 0.50), 1.0);
+            if !gfx::curve_fill_strokes(s, &path, anchor, alpha(col, 0.10), alpha(col, 0.10), &[(alpha(col, 0.50), 1.0)]) {
+                gfx::fill_under(s, &path, anchor, alpha(col, 0.10), alpha(col, 0.10));
+                gfx::polyline(s, &path, alpha(col, 0.50), 1.0);
+            }
         }
         if has_split {
-            for (path, col, dim) in [(&tail, p.split_tonal, tonal_dim), (&trans, p.split_trans, trans_dim)] {
-                gfx::polyline(s, path, alpha(col, 0.20 * dim), 5.0);
-                gfx::polyline(s, path, alpha(col, dim), 2.0);
-            }
             for which in 1..=2 {
                 let r = self.legend_rect(which);
                 let r = (ox + r.0, oy + r.1, r.2, r.3);
@@ -612,7 +633,9 @@ impl Graph {
             gfx::text(s, (ox + w - 58.0, oy + 46.0, 50.0, 12.0), "PHASE", 10.0, alpha(C(0xffffc46b), 0.9), Align::Right);
         }
 
-        // Nodes. Their readouts (anchor x, top, gap, text, size, ink) are drawn after the last node.
+        // Nodes and the readouts over them stay inside the graph; the curves were clipped by the
+        // caller's curve clip while they baked.
+        s.clip_round(gfx::rect(self.rect), 4.0);
         let mut later: Vec<(f32, f32, f32, String, f32, C)> = Vec::new();
         for i in 0..NUM_BANDS {
             if !self.visible(i) {
@@ -696,7 +719,7 @@ impl Graph {
                     gfx::line(s, cx, cy, cx, y, alpha(col, 0.95), 1.0);
                     gfx::stroke_ellipse(s, (cx - 4.0, y - 4.0, 8.0, 8.0), alpha(col, 0.95), 1.2);
                 }
-                let t = format!("E {:.1}  T {:.1}  R {:.1}  G {:.1}", ctx.dyn_envelope_db(i), ctx.dyn_threshold_db(i), b.dyn_range_db, off);
+                let t = format!("E {:.0}  T {:.0}  R {:.1}  G {:.0}", whole_number(ctx.dyn_envelope_db(i)), whole_number(ctx.dyn_threshold_db(i)), b.dyn_range_db, whole_number(off));
                 later.push((cx, cy - 18.0, 14.0, t, 10.0, p.text_bright));
             }
         }
@@ -754,6 +777,7 @@ impl Graph {
             }
             readout(s, self.rect, x, y - 26.0, 12.0, &t, 11.0, p.text_bright);
         }
+        s.pop_clip();
     }
 
     fn select(&mut self, i: usize, ev: &mut Vec<Event>) {
@@ -1157,6 +1181,13 @@ pub fn monitor_label(mode: i32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn whole_numbers_never_show_negative_zero() {
+        assert_eq!(format!("{:.0}", whole_number(-0.4)), "0");
+        assert_eq!(format!("{:.0}", whole_number(-1.4)), "-1");
+        assert_eq!(format!("{:.0}", whole_number(-0.0)), "0");
+    }
+
     #[test]
     fn readouts_stay_inside_the_graph() {
         let mut s = Scene::new();

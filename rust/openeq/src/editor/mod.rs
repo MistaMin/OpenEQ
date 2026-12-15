@@ -23,7 +23,7 @@ use crate::shared::Shared;
 use gfx::R;
 use openplugin::core::editor::{DamageRect, DamageTracker, FileDialog, Key, Modifiers, SizeRange, TextEdit, Tooltip};
 use openplugin::core::{Editor, EditorHost, EditorState, Frame};
-use openplugin::dri::goodlookindri::scene::Scene;
+use openplugin::dri::goodlookindri::scene::{Image, Rect, Scene};
 use openplugin::dri::SceneCanvas;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -152,8 +152,18 @@ pub struct OpenEqEditor {
     /// `(static_gen, width bits, height bits, scale bits)` of the last real paint.
     painted_key: Option<(u64, u32, u32, u32)>,
     static_regions: Vec<widgets::Region>,
+    /// Bumped when the floating chrome content changes: interaction, values, visible readouts.
+    chrome_gen: u64,
+    /// `(chrome_gen, width bits, height bits, scale bits)` of the baked chrome image.
+    chrome_key: Option<(u64, u32, u32, u32)>,
+    chrome_img: Vec<(Arc<Image>, Rect)>,
+    chrome_baked: Option<gfx::BakedChrome>,
+    chrome_live: bool,
+    chrome_bound: R,
+    chrome_regions: Vec<widgets::Region>,
+    last_chrome_readout: [u32; 4],
     last_graph_gen: u64,
-    last_dyn: [u32; NUM_BANDS],
+    last_dyn: [[u32; 3]; NUM_BANDS],
     last_in_peak: u32,
     last_out_peak: u32,
     last_clipped: bool,
@@ -224,8 +234,16 @@ impl OpenEqEditor {
             static_gen: 1,
             painted_key: None,
             static_regions: Vec::new(),
+            chrome_gen: 1,
+            chrome_key: None,
+            chrome_img: Vec::new(),
+            chrome_baked: None,
+            chrome_live: false,
+            chrome_bound: (0.0, 0.0, 0.0, 0.0),
+            chrome_regions: Vec::new(),
+            last_chrome_readout: [0; 4],
             last_graph_gen: 0,
-            last_dyn: [0; NUM_BANDS],
+            last_dyn: [[0; 3]; NUM_BANDS],
             last_in_peak: 0,
             last_out_peak: 0,
             last_clipped: false,
@@ -532,15 +550,21 @@ impl OpenEqEditor {
 
     fn repaint_all(&mut self) {
         self.static_gen = self.static_gen.wrapping_add(1);
+        self.chrome_gen = self.chrome_gen.wrapping_add(1);
+        self.chrome_live = false;
         self.dirty.add_all();
     }
 
     fn mark_plot(&mut self) {
         let l = self.layout();
         self.dirty.add(DamageRect::from_tuple(l.plot).expanded(20.0));
-        self.dirty.add(DamageRect::from_tuple(l.inspector).expanded(8.0));
-        let gb = l.graph_bounds;
-        self.dirty.add(DamageRect::new(gb.0, gb.1, gb.2, 36.0));
+    }
+
+    fn mark_chrome(&mut self) {
+        let b = self.chrome_bound;
+        if b.2 > 0.0 && b.3 > 0.0 {
+            self.dirty.add(DamageRect::from_tuple(gfx::expanded(b, 2.0)));
+        }
     }
 
     fn mark_rail(&mut self, rail: R) {
@@ -552,23 +576,8 @@ impl OpenEqEditor {
     /// The plot's own damage is expanded for glow; this test uses the plot itself, so a meter
     /// rail beside it does not rebuild the spectrum.
     fn hits_plot(&self, rects: &[DamageRect]) -> bool {
-        let l = self.layout();
-        let gb = l.graph_bounds;
-        let mut hot = vec![
-            DamageRect::from_tuple(l.plot),
-            DamageRect::from_tuple(l.inspector),
-            DamageRect::new(gb.0, gb.1, gb.2, 36.0),
-        ];
-        if self.settings_open || self.alert.is_some() || self.menu.is_some() {
-            hot.push(DamageRect::new(0.0, 0.0, self.width, self.height));
-        }
-        if let Some(r) = l.engine_popover {
-            hot.push(DamageRect::from_tuple(r).expanded(8.0));
-        }
-        if let Some(r) = l.io_popover {
-            hot.push(DamageRect::from_tuple(r).expanded(8.0));
-        }
-        rects.iter().any(|r| hot.iter().any(|h| r.touches(h)))
+        let hot = DamageRect::from_tuple(self.layout().plot);
+        rects.iter().any(|r| r.touches(&hot))
     }
 }
 
@@ -631,7 +640,7 @@ impl Editor for OpenEqEditor {
         }
     }
 
-    fn tick(&mut self, _dt: f32) {
+    fn tick(&mut self, dt: f32) {
         self.tick_count += 1;
         let Some(sh) = self.ctl.clone() else { return };
         let mut structural = false;
@@ -670,7 +679,7 @@ impl Editor for OpenEqEditor {
         }
         self.pump_links();
         self.graph.refresh(&self.values);
-        self.graph.step_motion();
+        self.graph.step_motion(dt);
         let source = sh.spectrum_source.load(Ordering::Relaxed);
         self.analyzer.monitor_mode = sh.monitor_mode.load(Ordering::Relaxed);
         let rate = settings::analyzer_refresh_hz();
@@ -686,12 +695,17 @@ impl Editor for OpenEqEditor {
         let graph_gen = sh.graph_generation.load(Ordering::Acquire);
         if graph_gen != self.last_graph_gen {
             self.last_graph_gen = graph_gen;
+            structural = true;
             plot = true;
         }
         for i in 0..NUM_BANDS {
-            let bits = sh.dyn_gain_db[i].load().to_bits();
-            if bits != self.last_dyn[i] {
-                self.last_dyn[i] = bits;
+            let now = [
+                sh.dyn_gain_db[i].load().to_bits(),
+                sh.dyn_envelope_db[i].load().to_bits(),
+                sh.dyn_threshold_db[i].load().to_bits(),
+            ];
+            if now != self.last_dyn[i] {
+                self.last_dyn[i] = now;
                 plot = true;
             }
         }
@@ -722,13 +736,38 @@ impl Editor for OpenEqEditor {
             self.refresh_badge();
             structural = true;
         }
+        let mut chrome_moved = false;
+        if self.tab == Tab::Dyn {
+            let b = self.graph.selected;
+            let (e, t, gg) = self.sh().map(|s| (s.dyn_envelope_db[b].load(), s.dyn_threshold_db[b].load(), s.dyn_gain_db[b].load())).unwrap_or((-100.0, -24.0, 0.0));
+            let q = |v: f32| ((v * 10.0).round() as i32) as u32;
+            let now = [q(e), q(t), q(gg), 0];
+            if now != self.last_chrome_readout {
+                self.last_chrome_readout = now;
+                chrome_moved = true;
+            }
+        } else if self.tab == Tab::Split && self.inspector_open {
+            let now = [self.split_meter[0].to_bits(), self.split_meter[1].to_bits(), self.split_meter[2].to_bits(), 0];
+            if now != self.last_chrome_readout {
+                self.last_chrome_readout = now;
+                chrome_moved = true;
+            }
+        } else {
+            self.last_chrome_readout = [0; 4];
+        }
         if structural {
             self.repaint_all();
         }
-        if plot {
+        let freeze = self.settings_open;
+        if plot && !freeze {
             self.mark_plot();
         }
-        if in_dirty || out_dirty {
+        if chrome_moved && !freeze {
+            self.chrome_gen = self.chrome_gen.wrapping_add(1);
+            self.chrome_live = true;
+            self.mark_chrome();
+        }
+        if (in_dirty || out_dirty) && !freeze {
             let l = self.layout();
             if in_dirty {
                 self.mark_rail(l.input_rail);
@@ -749,31 +788,81 @@ impl Editor for OpenEqEditor {
         gfx::set_raster_scale(scale);
         let pending = self.dirty.pending().map(|d| d.to_vec());
         let key = (self.static_gen, self.width.to_bits(), self.height.to_bits(), scale.to_bits());
-        let skip = self.painted_key == Some(key) && pending.as_ref().is_some_and(|r| r.is_empty());
+        let chrome_key = (self.chrome_gen, self.width.to_bits(), self.height.to_bits(), scale.to_bits());
+        let chrome_changed = self.chrome_key != Some(chrome_key);
+        let skip = self.painted_key == Some(key) && !chrome_changed && pending.as_ref().is_some_and(|r| r.is_empty());
         let frame = if skip {
             self.dirty.clear();
-            if self.graph.moving {
+            if self.graph.moving && !self.settings_open {
                 self.mark_plot();
             }
             self.canvas.frame_damaged(scale, self.static_gen, |_| {}, |_| {}, Some(&[]))
         } else {
+            let static_fresh = self.painted_key != Some(key);
             let mut static_scene = Scene::new();
+            let static_regions = if static_fresh { self.paint_static(&mut static_scene) } else { Vec::new() };
+            let plot_live = static_fresh || pending.as_ref().is_none_or(|rs| self.hits_plot(rs));
+            if chrome_changed {
+                let mut updated = false;
+                if self.chrome_live && self.chrome_baked.as_ref().is_some_and(|b| b.matches(scale)) {
+                    let rects = self.chrome_live_rects();
+                    if !rects.is_empty() {
+                        let mut chrome_scene = Scene::new();
+                        let regions = self.paint_chrome(&mut chrome_scene);
+                        self.chrome_regions = regions;
+                        if let Some(baked) = self.chrome_baked.as_mut() {
+                            self.chrome_img = baked.update(&chrome_scene, scale, &rects);
+                            self.chrome_bound = baked.bounds();
+                        }
+                        updated = true;
+                    }
+                }
+                if !updated {
+                    let mut chrome_scene = Scene::new();
+                    let regions = self.paint_chrome(&mut chrome_scene);
+                    self.chrome_regions = regions;
+                    match gfx::BakedChrome::bake(&chrome_scene, scale, (0.0, 0.0, self.width, self.height)) {
+                        Some(baked) => {
+                            self.chrome_bound = baked.bounds();
+                            self.chrome_img = baked.images();
+                            self.chrome_baked = Some(baked);
+                        }
+                        None => {
+                            self.chrome_bound = (0.0, 0.0, 0.0, 0.0);
+                            self.chrome_img = Vec::new();
+                            self.chrome_baked = None;
+                        }
+                    }
+                }
+                self.chrome_key = Some(chrome_key);
+                self.chrome_live = false;
+            }
+            let chrome_touch = chrome_changed || (!self.chrome_img.is_empty() && {
+                let hot = DamageRect::from_tuple(gfx::expanded(self.chrome_bound, 50.0));
+                pending.as_ref().is_none_or(|rs| rs.iter().any(|r| r.touches(&hot)))
+            });
             let mut dynamic_scene = Scene::new();
-            let plot_live = self.painted_key != Some(key) || pending.as_ref().is_none_or(|rs| self.hits_plot(rs));
-            let static_regions = self.paint_pass(&mut static_scene, true, false, false);
-            let dyn_regions = self.paint_pass(&mut dynamic_scene, false, true, plot_live);
-            if plot_live || pending.is_none() {
-                self.static_regions = static_regions;
+            let dyn_regions = self.paint_dynamic(&mut dynamic_scene, true, plot_live);
+            if chrome_touch {
+                for (img, dest) in &self.chrome_img {
+                    dynamic_scene.image(img, *dest, 1.0);
+                }
+            }
+            if static_fresh {
+                self.static_regions = static_regions.clone();
+            }
+            if static_fresh || plot_live || chrome_changed || pending.is_none() {
                 let mut regions = self.static_regions.clone();
                 regions.extend(dyn_regions);
+                if plot_live || chrome_changed || pending.is_none() {
+                    regions.extend(self.chrome_regions.clone());
+                }
                 self.regions = regions;
-            } else {
-                self.static_regions = static_regions;
             }
             let damage = if pending.is_none() { None } else { pending.as_deref() };
             let moving = self.graph.moving;
             self.dirty.clear();
-            if moving {
+            if moving && !self.settings_open {
                 self.mark_plot();
             }
             self.painted_key = Some(key);
@@ -802,6 +891,9 @@ impl Editor for OpenEqEditor {
         self.modifiers = modifiers;
         let handled = self.on_key(key);
         self.handle_events();
+        if handled {
+            self.repaint_all();
+        }
         handled
     }
 
