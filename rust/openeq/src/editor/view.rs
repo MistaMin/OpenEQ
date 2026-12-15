@@ -269,6 +269,7 @@ impl OpenEqEditor {
         if let Some(sh) = self.ctl.clone() {
             let snap = sh.graph.read();
             let mut graph = std::mem::take(&mut self.graph);
+            graph.rect = l.plot;
             gfx::set_curve_clip(l.plot, 4.0);
             graph.paint_response_fill(s, &super::actions::ReadCtx { ed: self }, &snap);
             gfx::clear_curve_clip();

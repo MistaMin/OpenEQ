@@ -99,54 +99,90 @@ fn emit_images(s: &mut Scene, images: &[(Arc<Image>, Rect)]) {
 }
 
 pub fn zeroed_pixel_arc(n: usize) -> Arc<[u32]> {
-    // All zero bits are a valid premultiplied transparent pixel.
-    let uninit: Arc<[std::mem::MaybeUninit<u32>]> = Arc::new_zeroed_slice(n);
-    unsafe { std::mem::transmute(uninit) }
+    Arc::from(vec![0u32; n])
 }
 
-/// Solid horizontal line for the graph grid, cached as a 1:1 image across frames.
+/// Solid horizontal line for the graph grid, cached as a 1:1 image across frames. Matches the
+/// coverage of the centered `Line` stroke, including its round end caps.
 pub fn grid_hline(s: &mut Scene, x0: f32, x1: f32, y: f32, colour: C) {
     let sc = super::path_raster::current_scale();
+    let s_int = (sc - sc.round()).abs() < 1e-3 && sc >= 1.0;
     let (px0, px1, py) = ((x0 * sc).round() as i64, (x1 * sc).round() as i64, (y * sc).round() as i64);
     let whole = |v: f32| (v * sc - (v * sc).round()).abs() < 1e-3;
-    if !(sc > 0.0) || !whole(x0) || !whole(x1) || !whole(y) || px1 <= px0 || colour.a() == 0 {
-        hline(s, y, x0, x1, colour);
+    if !s_int || !whole(x0) || !whole(x1) || !whole(y) || px1 <= px0 || colour.a() == 0 {
+        line(s, x0, y + 0.5, x1, y + 0.5, colour, 1.0);
         return;
     }
-    let (w, h) = ((px1 - px0) as u32, (sc.round() as u32).max(1));
-    let key = (0x51a7u64 ^ ((w as u64) << 32) ^ (h as u64), (colour.0 as u64) ^ (sc.to_bits() as u64));
+    let hw = (sc * 0.5).max(0.5);
+    let pad = hw.ceil() as i64;
+    let (w, h) = ((px1 - px0 + 2 * pad) as u32, (sc.round() as u32).max(1));
+    let key = (
+        0x51a7u64 ^ ((w as u64) << 32) ^ (h as u64) ^ ((pad as u64) << 48),
+        (colour.0 as u64) ^ (sc.to_bits() as u64),
+    );
     if let Some(images) = cache_images(key) {
         emit_images(s, &images);
         return;
     }
     let mut px = zeroed_pixel_arc((w * h) as usize);
     let dst = Arc::get_mut(&mut px).expect("unique");
-    dst.fill(premul_mix(colour, colour, 0.0, 1.0));
-    let dest = Rect::new(px0 as f32 / sc, py as f32 / sc, w as f32 / sc, h as f32 / sc);
+    let full = premul_mix(colour, colour, 0.0, 1.0);
+    dst.fill(full);
+    let (wu, hu) = (w as usize, h as usize);
+    for row in 0..hu {
+        let dy = row as f32 + 0.5 - sc * 0.5;
+        for i in 0..pad {
+            let dx = pad as f32 - i as f32 - 0.5;
+            let cov = (hw + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+            let col = if cov >= 0.999 { full } else { premul_mix(colour, colour, 0.0, cov) };
+            dst[row * wu + i as usize] = col;
+            dst[row * wu + (wu - 1 - i as usize)] = col;
+        }
+    }
+    let dest = Rect::new((px0 - pad) as f32 / sc, py as f32 / sc, w as f32 / sc, h as f32 / sc);
     let images = vec![(Arc::new(Image::new(w, h, px)), dest)];
     remember_images(key, images.clone());
     emit_images(s, &images);
 }
 
-/// Solid vertical line for the graph grid, cached as a 1:1 image across frames.
+/// Solid vertical line for the graph grid, cached as a 1:1 image across frames. Matches the
+/// coverage of the centered `Line` stroke, including its round end caps.
 pub fn grid_vline(s: &mut Scene, x: f32, y0: f32, y1: f32, colour: C) {
     let sc = super::path_raster::current_scale();
+    let s_int = (sc - sc.round()).abs() < 1e-3 && sc >= 1.0;
     let (xdev, py0, py1) = ((x * sc).round() as i64, (y0 * sc).round() as i64, (y1 * sc).round() as i64);
     let whole = |v: f32| (v * sc - (v * sc).round()).abs() < 1e-3;
-    if !(sc > 0.0) || !whole(x) || !whole(y0) || !whole(y1) || py1 <= py0 || colour.a() == 0 {
-        vline(s, x, y0, y1, colour);
+    if !s_int || !whole(x) || !whole(y0) || !whole(y1) || py1 <= py0 || colour.a() == 0 {
+        line(s, x + 0.5, y0, x + 0.5, y1, colour, 1.0);
         return;
     }
-    let (w, h) = ((sc.round() as u32).max(1), (py1 - py0) as u32);
-    let key = (0x71c3u64 ^ ((h as u64) << 32) ^ (w as u64), (colour.0 as u64) ^ 0x55aa55aa ^ (sc.to_bits() as u64));
+    let hw = (sc * 0.5).max(0.5);
+    let pad = hw.ceil() as i64;
+    let (w, h) = ((sc.round() as u32).max(1), (py1 - py0 + 2 * pad) as u32);
+    let key = (
+        0x71c3u64 ^ ((h as u64) << 32) ^ (w as u64) ^ ((pad as u64) << 48),
+        (colour.0 as u64) ^ 0x55aa55aa ^ (sc.to_bits() as u64),
+    );
     if let Some(images) = cache_images(key) {
         emit_images(s, &images);
         return;
     }
     let mut px = zeroed_pixel_arc((w * h) as usize);
     let dst = Arc::get_mut(&mut px).expect("unique");
-    dst.fill(premul_mix(colour, colour, 0.0, 1.0));
-    let dest = Rect::new(xdev as f32 / sc, py0 as f32 / sc, w as f32 / sc, h as f32 / sc);
+    let full = premul_mix(colour, colour, 0.0, 1.0);
+    dst.fill(full);
+    let (wu, hu) = (w as usize, h as usize);
+    for col_i in 0..wu {
+        let dx = col_i as f32 + 0.5 - sc * 0.5;
+        for i in 0..pad {
+            let dy = pad as f32 - i as f32 - 0.5;
+            let cov = (hw + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+            let col = if cov >= 0.999 { full } else { premul_mix(colour, colour, 0.0, cov) };
+            dst[i as usize * wu + col_i] = col;
+            dst[(hu - 1 - i as usize) * wu + col_i] = col;
+        }
+    }
+    let dest = Rect::new(xdev as f32 / sc, (py0 - pad) as f32 / sc, w as f32 / sc, h as f32 / sc);
     let images = vec![(Arc::new(Image::new(w, h, px)), dest)];
     remember_images(key, images.clone());
     emit_images(s, &images);
@@ -1658,7 +1694,7 @@ impl AlphaCanvas {
             Cmd::StrokePoly { pts, color, width, closed } => self.stroke_poly(pts, *color, *width, *closed),
             Cmd::StrokeArc { center, radius, from, to, color, width } => self.stroke_arc(*center, *radius, *from, *to, *color, *width),
             Cmd::Text { at, text, color, size, center } => self.text(*at, text, *color, *size, *center, FontId::DEFAULT),
-            Cmd::ClipRound { rect, radius } => self.clips.push(Clip::new(*rect, *radius, self.scale, self.ox, self.oy)),
+            Cmd::ClipRound { rect, radius } => self.clips.push(Clip::new(*rect, *radius, self.scale, 0.0, 0.0)),
             Cmd::PopClip => { self.clips.pop(); }
             Cmd::Shadow { shape, sigma, color } => self.shadow(*shape, *sigma, *color),
             Cmd::Fill { shape, paint, feather, .. } => {
@@ -1891,8 +1927,8 @@ impl BakedChrome {
         for r in rects {
             let dx0 = ((r.0 * scale).floor() as i64 - self.x0 - 1).clamp(0, self.w as i64) as usize;
             let dy0 = ((r.1 * scale).floor() as i64 - self.y0 - 1).clamp(0, self.h as i64) as usize;
-            let dx1 = ((r.2 * scale).ceil() as i64 - self.x0 + 1).clamp(0, self.w as i64) as usize;
-            let dy1 = ((r.3 * scale).ceil() as i64 - self.y0 + 1).clamp(0, self.h as i64) as usize;
+            let dx1 = (((r.0 + r.2) * scale).ceil() as i64 - self.x0 + 1).clamp(0, self.w as i64) as usize;
+            let dy1 = (((r.1 + r.3) * scale).ceil() as i64 - self.y0 + 1).clamp(0, self.h as i64) as usize;
             if dx1 <= dx0 || dy1 <= dy0 {
                 continue;
             }
@@ -2003,7 +2039,7 @@ mod tests {
     }
 
     #[test]
-    fn combined_curve_strips_match_fill_and_stroke_layers() {
+    fn column_fill_matches_the_polygon() {
         let pts: Vec<Point> = (0..=80)
             .map(|i| {
                 let t = i as f32 / 80.0;
@@ -2049,6 +2085,71 @@ mod tests {
             let diff = mean_channel_diff(&slow, &fast);
             assert!(diff < 0.5, "scale {scale}: stroke mean channel difference {diff}");
         }
+    }
+
+    fn baked_clip_pixels(baked: &BakedChrome) -> (u32, u32, usize) {
+        let mut red = 0u32;
+        let mut green = 0u32;
+        let mut count = 0usize;
+        for (img, _) in baked.images() {
+            for &p in img.px.iter() {
+                if (p >> 24) != 0 {
+                    count += 1;
+                    red += (p >> 16) & 255;
+                    green += (p >> 8) & 255;
+                }
+            }
+        }
+        (red, green, count)
+    }
+
+    #[test]
+    fn grid_lines_match_the_centered_stroke() {
+        let colour = C(0x42aab6bd);
+        for scale in [1.0f32, 2.0] {
+            set_raster_scale(0.0);
+            let slow = paint_line_test(scale, |s| {
+                s.line(Point::new(10.0, 50.5), Point::new(170.0, 50.5), colour, 1.0);
+                s.line(Point::new(50.5, 8.0), Point::new(50.5, 102.0), colour, 1.0);
+            });
+            set_raster_scale(scale);
+            let fast = paint_line_test(scale, |s| {
+                grid_hline(s, 10.0, 170.0, 50.0, colour);
+                grid_vline(s, 50.0, 8.0, 102.0, colour);
+            });
+            set_raster_scale(0.0);
+            let diff = mean_channel_diff(&slow, &fast);
+            assert!(diff < 0.5, "scale {scale}: grid line mean channel difference {diff}");
+            let (w, _) = ((180.0 * scale).round() as usize, 0);
+            let mut max = 0;
+            let mut at = (0usize, 0usize, 0u32, 0u32);
+            for (i, (&a, &b)) in slow.iter().zip(&fast).enumerate() {
+                let c = |sh: u32| (((a >> sh) & 255) as i32 - ((b >> sh) & 255) as i32).abs();
+                let d = c(16).max(c(8)).max(c(0));
+                if d > max { max = d; at = (i % w, i / w, a, b); }
+            }
+            assert!(max <= 1, "scale {scale}: grid line max channel difference {max} at {at:?}");
+        }
+    }
+
+    #[test]
+    fn baked_chrome_renders_clipped_contents_on_bake_and_update() {
+        let mut scene = Scene::new();
+        scene.clip_round(Rect::new(400.0, 400.0, 100.0, 50.0), 0.0);
+        scene.fill_rect(Rect::new(360.0, 360.0, 180.0, 130.0), C(0xffff0000), C(0xffff0000), true);
+        scene.pop_clip();
+        let mut baked = BakedChrome::bake(&scene, 1.0, (0.0, 0.0, 1000.0, 600.0)).expect("baked chrome");
+        let (red, green, count) = baked_clip_pixels(&baked);
+        assert_eq!(count, 5000, "clipped red fill keeps only the clip rect");
+        assert!(red > 0 && green == 0, "clipped fill rendered red");
+        let mut next = Scene::new();
+        next.clip_round(Rect::new(400.0, 400.0, 100.0, 50.0), 0.0);
+        next.fill_rect(Rect::new(360.0, 360.0, 180.0, 130.0), C(0xff00ff00), C(0xff00ff00), true);
+        next.pop_clip();
+        baked.update(&next, 1.0, &[(390.0, 390.0, 120.0, 70.0)]);
+        let (red, green, count) = baked_clip_pixels(&baked);
+        assert_eq!(count, 5000, "updated clipped fill keeps only the clip rect");
+        assert!(green > 0 && red == 0, "updated clipped fill rendered green");
     }
 
     #[test]
