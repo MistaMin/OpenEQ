@@ -1,10 +1,14 @@
 # Third-party licenses
 
-OpenEQ's own source code is MIT licensed (see `LICENSE`). Official binaries are freeware under
-`BINARY_LICENSE.txt`.
+OpenEQ 1.2.0 (`rust/openeq`). OpenEQ's own source code is MIT licensed (see `../../LICENSE`),
+copyright (c) 2026 Marcos Quirino Deida. Official binaries are freeware under `BINARY_LICENSE.txt`.
 
-Rust crates in the build (`cargo tree -e normal`, all platforms; some are used on one platform only or
-only while building):
+Rust crates in the build (`cargo tree --manifest-path Cargo.toml -e normal --target all`, all
+platforms; some are used on one platform only or only while building). This table was checked crate by
+crate against that tree and `cargo metadata` for OpenEQ 1.2.0; every crate and version below is in
+the normal dependency graph. Dev-dependencies used only by `cargo test` (for example
+`openplugin-testing`, `autocfg`, `rustversion` and `version_check`) are not shipped in the plug-in
+and are not listed.
 
 | Crate | Version | License |
 |---|---|---|
@@ -66,12 +70,19 @@ only while building):
 
 | Component | Used for | License |
 |---|---|---|
+| OpenPluginSDK (Git revision `247999b364e2dac75458713f44e7f50ac17d7008`, pinned in `Cargo.toml`) | plugin framework, editor and format shells; provides the `openplugin-*` crates above | MIT OR Apache-2.0 |
+| GoodLookin DRI (`goodlookindri` and `goodlookindri-shell` crates from that OpenPluginSDK checkout) | widgets, window shell and bundled typeface | MIT |
 | Source Sans Pro Semibold (copyright 2010, 2012 Adobe Systems Incorporated, with Reserved Font Name 'Source') | the toolkit's built-in typeface, inside the binaries | SIL Open Font License 1.1 (`SourceSansPro-OFL.txt`) |
 | CLAP | CLAP format | MIT, Copyright Alexandre Bique |
 | LV2 | LV2 format | ISC |
 | VST3 SDK | VST3 format | MIT |
 | Audio Unit SDK (macOS) | Audio Unit format | Apache License 2.0 |
 | AAX SDK (Avid; macOS, build time only; not part of this repository) | AAX format | Avid AAX Developer Agreement / SDK License |
+
+The Source Sans Pro OFL text is shipped with the Windows and Linux packages as
+`SourceSansPro-OFL.txt`. The OpenPluginSDK source and the Avid AAX SDK are not part of this
+repository; the AAX SDK is used at build time only. AAX SDK attribution: AAX and Pro Tools are
+trademarks of Avid Technology, Inc.
 
 VST is a trademark of Steinberg Media Technologies GmbH. Audio Units is a trademark of Apple Inc.
 AAX and Pro Tools are trademarks of Avid Technology, Inc. Other format names are used only to describe

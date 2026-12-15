@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0
+
+- OpenEQ 1.2.0 is the Rust build in `rust/openeq`. It replaces the experimental 1.1.0 packages and is the released version, with the redesigned studio UI and a GUI performance update. The C++ JUCE source in `Source/` stays at 1.0.3 Beta.
+- Redesigned editor: one-row top bar (Undo/Redo, A/B, Preset, MODE, Engine, Settings, Full/Win, BYPASS, Ø and MON), slim IN/OUT meter rails, a floating inspector dock with EQ, DYN, SPLIT, RESO and LIST pages and a band strip, DSP ENGINE and MASTER I/O popovers, a settings sheet, and Graphite, Light and High Contrast themes. The DYN page has Main and Detector / SC views.
+- GUI performance: the editor skips repaints of the graph, spectrum, meters and split display while nothing changes. The moving peak meters and the DYN E/T/G readouts show whole numbers; RATIO keeps one decimal (X.X:1).
+- Digital+ Steps now takes effect when changed and after a session reload. The 1.0.3 fixes (repeated LV2 offline renders, linear-phase filter rebuilds in VST3 and LV2, 2x oversampling while playing, preset import/saving, undo after loading, offline render oversampling, Output Gain sidechain) are merged into the Rust build.
+- Same 1,354 parameters and state format as 1.0.3. Audio Unit, VST3, CLAP, LV2 and AAX on macOS 11 or later (universal, signed and notarized `.pkg`); VST3, CLAP and LV2 on Windows (x64, unsigned installer) and Linux (x86_64, `.tar.gz`). No Standalone application.
+- Known issues: the AAX has no page tables (the AAX validator's page-table test fails); Windows and Linux builds have automated tests and validators on CI and are not yet tried in a DAW host. Final 1.2.0 validator, host and hash results: the Rust crate, the macOS universal binaries and their validators, and the REAPER 7.80 CLAP host checks passed, with the signed AAX validator at 5 of 6; the full report and the host limits are in [RELEASE_NOTES.md](RELEASE_NOTES.md), and SHA-256 checksums, sizes and the manifest are on the [v1.2.0 release page](https://github.com/MistaMin/OpenEQ/releases/tag/v1.2.0).
+
 ## 1.1.0
 
 - The first packages of the Rust build in `rust/openeq`, for testing only. The build in `Source/` stays at 1.0.3 Beta; use that one for normal work.
