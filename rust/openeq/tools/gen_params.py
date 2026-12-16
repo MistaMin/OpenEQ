@@ -59,7 +59,7 @@ for i in range(32):
     f(p+"freq", B+"Frequency", FREQ, dfreq)
     f(p+"gain", B+"Gain", lin(-30, 30, 0.01), 0.0)
     f(p+"q", B+"Q", QR, 1.0)
-    c(p+"slope", B+"Slope", 'SLOPES', 1)
+    c(p+"slope", B+"Slope (Stepped)", 'SLOPES', 1)  # legacy stepped choice; name kept distinct from slopeN
     c(p+"stereo", B+"Stereo Mode", 'STEREO_MODES', 0)
     b(p+"solo", B+"Solo", False)
     b(p+"dynOn", B+"Dynamic On", False)
