@@ -47,3 +47,55 @@ fn every_frame_count_up_to_the_buffer_length_works() {
         assert!(finite(&buffers), "frames = {frames}");
     }
 }
+
+/// 40 blocks after a click in the first sample, the left channel.
+fn click(plugin: &mut OpenEQ) -> Vec<f32> {
+    let mut out = Vec::new();
+    for block in 0..40 {
+        let mut buffers = stereo(512, 0.0);
+        if block == 0 {
+            buffers.iter_mut().for_each(|c| c[0] = 0.5);
+        }
+        run(plugin, &mut buffers, 512);
+        out.append(&mut buffers[0]);
+    }
+    out
+}
+
+/// Render Quality gives an offline pass another latency than playback. Hosts such as REAPER switch a
+/// running instance to offline and back without a new `prepare`: the latency must be right before the
+/// first block, the first sample of the pass must be heard, and the pass must start with the EQ's
+/// curve, not flat until the new kernel is designed.
+#[test]
+fn a_render_quality_of_its_own_keeps_the_start_of_the_render() {
+    let largest = |x: &[f32]| (0..x.len()).max_by(|&a, &b| x[a].abs().total_cmp(&x[b].abs())).unwrap();
+    for (render_quality, half_kernel) in [(1.0, 1024), (2.0, 2048), (3.0, 4096), (4.0, 8192)] {
+        let mut plugin = OpenEQ::default();
+        plugin.set_param("processingMode", 1.0);
+        plugin.set_param("renderQuality", render_quality);
+        plugin.set_param("b0_gain", 18.0);
+        plugin.prepare(48000.0, 512, 2);
+        plugin.reset();
+        assert_eq!((largest(&click(&mut plugin)), plugin.latency()), (2048, 2048), "playback uses its own quality");
+        for pass in 1..=2 {
+            for (offline, latency) in [(true, half_kernel), (false, 2048)] {
+                let at = format!("Render Quality {render_quality}, pass {pass}, offline {offline}");
+                plugin.set_offline(offline);
+                assert_eq!(plugin.latency(), latency, "{at}");
+                plugin.reset();
+                let first = click(&mut plugin);
+                assert_eq!(largest(&first), latency, "{at}");
+                assert!((first[latency] - 0.5).abs() < 0.01, "{at}: level {}", first[latency]);
+                if offline {
+                    while !plugin.kernel_designs_settled() {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    plugin.reset();
+                    let settled = click(&mut plugin);
+                    let off = first.iter().zip(&settled).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    assert!(off < 1e-4, "{at}: starts {off} away from the EQ's curve");
+                }
+            }
+        }
+    }
+}
