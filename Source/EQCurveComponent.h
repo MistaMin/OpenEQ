@@ -32,7 +32,10 @@ public:
     /** Called when a double right-click on empty space asks to toggle grab. The editor keeps its Grab button and analyzer freeze in step. */
     std::function<void (bool armed)> onGrabRequested;
     int getSelectedBand() const { return selectedBand; }
-    void setSelectedBandExternally (int index) { selectedBand = index; repaint(); }
+    /** Selects this band and no other, without calling onBandSelected. */
+    void setSelectedBandExternally (int index);
+    /** Whether a band is selected: what Delete removes and a drag moves, and what the editor marks. */
+    bool isBandSelected (int index) const;
     /** Opens the typed value entry for a band, as a double-click on its node does. */
     void editBandValues (int index) { openValueEntry (index); }
 
@@ -78,6 +81,7 @@ private:
     int findHandleAt (juce::Point<float> pos) const;
     int findFreeBandSlot() const;
     void selectBand (int index);
+    void selectionChanged();
     void openValueEntry (int index);
     void commitValueEntry();
     void removeSelected();
@@ -121,7 +125,7 @@ private:
     bool graphNeedsPaint();
     int timerRateHz = 30;
     bool anySoloView = false;
-    int selectedBand = 0;
+    int selectedBand = 0; // the band the panels and one-band commands act on
     int draggingBand = -1;
     DragKind dragKind = DragKind::None;
     int hoverSatelliteBand = -1;
@@ -149,7 +153,7 @@ private:
     float dragGain = 0.0f;
     std::array<float, OpenEQAudioProcessor::numBands> originFrequency {};
     std::array<float, OpenEQAudioProcessor::numBands> originGain {};
-    std::vector<int> selection;
+    std::vector<int> selection; // every selected band, selectedBand among them; empty until one is chosen
     juce::TextEditor valueEditor;
     int valueBand = -1;
 

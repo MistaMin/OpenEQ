@@ -24,11 +24,8 @@ public:
     std::function<void (int)> onBandSelected;
     std::function<void (int)> onBandEdit;
 
-    void setSelectedBand (int index)
-    {
-        selectedBand = index;
-        repaint();
-    }
+    /** Whether a band's card is marked as selected. The graph holds the selection. */
+    std::function<bool (int)> isBandSelected;
 
     void paint (juce::Graphics& g) override
     {
@@ -197,7 +194,6 @@ private:
 
     void selectAndNotify (int index)
     {
-        selectedBand = index;
         if (onBandSelected != nullptr)
             onBandSelected (index);
         repaint();
@@ -226,7 +222,7 @@ private:
         g.fillRoundedRectangle (card.withHeight (18.0f), 5.0f);
         g.fillRect (card.withY (card.getY() + 12.0f).withHeight (6.0f));
 
-        const bool isSelected = index == selectedBand;
+        const bool isSelected = isBandSelected != nullptr && isBandSelected (index);
         const bool isDropTarget = dragging && cardIndexOf (index) == dropTarget;
         g.setColour (isSelected ? juce::Colours::white : (isDropTarget ? colour : juce::Colours::black.withAlpha (0.4f)));
         g.drawRoundedRectangle (card, 5.0f, isSelected || isDropTarget ? 1.6f : 1.0f);
@@ -283,7 +279,6 @@ private:
     }
 
     OpenEQAudioProcessor& processor;
-    int selectedBand = 0;
     int scrollX = 0;
     int dragSource = -1;
     int dropTarget = -1;

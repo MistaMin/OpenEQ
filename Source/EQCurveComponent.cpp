@@ -634,7 +634,8 @@ void EQCurveComponent::paint (juce::Graphics& g)
             drawStream (true);
         }
 
-        // Node: a lit orb in the band colour with a soft halo. The selected node is larger and ringed in white.
+        // Node: a lit orb in the band colour with a soft halo. Every selected node is ringed in white, and the
+        // one the panels show is larger.
         {
             const juce::Rectangle<float> orb (pos.x - radius, pos.y - radius, radius * 2.0f, radius * 2.0f);
             // The halo of the selected node breathes slowly. A dynamic band's halo also swells with the gain
@@ -656,7 +657,7 @@ void EQCurveComponent::paint (juce::Graphics& g)
             g.fillEllipse (orb);
             g.setColour (juce::Colour (0xff0b0f11).withAlpha (0.7f));
             g.drawEllipse (orb, 1.0f);
-            if (selected)
+            if (isBandSelected (i))
             {
                 g.setColour (ink.withAlpha (0.95f));
                 g.drawEllipse (orb.expanded (2.5f), 1.5f);
@@ -969,11 +970,28 @@ void EQCurveComponent::setGrabArmed (bool armed)
     repaint();
 }
 
-void EQCurveComponent::selectBand (int index)
+void EQCurveComponent::setSelectedBandExternally (int index)
 {
     selectedBand = index;
+    selection = { index };
+    repaint();
+}
+
+bool EQCurveComponent::isBandSelected (int index) const
+{
+    return index == selectedBand || std::find (selection.begin(), selection.end(), index) != selection.end();
+}
+
+void EQCurveComponent::selectBand (int index)
+{
+    setSelectedBandExternally (index);
+    selectionChanged();
+}
+
+void EQCurveComponent::selectionChanged()
+{
     if (onBandSelected != nullptr)
-        onBandSelected (index);
+        onBandSelected (selectedBand);
     repaint();
 }
 
@@ -1009,7 +1027,6 @@ void EQCurveComponent::mouseDown (const juce::MouseEvent& e)
             if ((e.mods.isCtrlDown() || e.mods.isCommandDown()) && AppSettings::get().ctrlRightClickDeletesBand())
             {
                 selectBand (hit.band);
-                selection = { hit.band };
                 removeSelected();
                 return;
             }
@@ -1106,24 +1123,14 @@ void EQCurveComponent::mouseDown (const juce::MouseEvent& e)
 
     if (hit.band >= 0)
     {
-        if (hit.kind == DragKind::Center)
-        {
-            if (e.mods.isShiftDown())
-            {
-                if (std::find (selection.begin(), selection.end(), hit.band) == selection.end())
-                    selection.push_back (hit.band);
-            }
-            else if (std::find (selection.begin(), selection.end(), hit.band) == selection.end())
-            {
-                selection.clear();
-                selection.push_back (hit.band);
-            }
-        }
-        else
-        {
+        // A band removed since it was selected must not be dragged along unseen.
+        std::erase_if (selection, [this] (int index) { return ! isBandVisible (index); });
+        const auto alreadySelected = [&] { return std::find (selection.begin(), selection.end(), hit.band) != selection.end(); };
+        if (hit.kind != DragKind::Center || ! (e.mods.isShiftDown() || alreadySelected()))
             selection.clear();
+        if (! alreadySelected())
             selection.push_back (hit.band);
-        }
+        selectedBand = hit.band;
 
         draggingBand = hit.band;
         dragKind = hit.kind;
@@ -1141,7 +1148,7 @@ void EQCurveComponent::mouseDown (const juce::MouseEvent& e)
         else if (dragKind == DragKind::TailSatellite)
             dragSplitGain = originSplitTail;
 
-        selectBand (hit.band);
+        selectionChanged();
         if (dragKind == DragKind::TransientSatellite)
             processor.beginEdit ("Edit Transient Gain");
         else if (dragKind == DragKind::TailSatellite)

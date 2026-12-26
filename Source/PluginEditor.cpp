@@ -502,15 +502,16 @@ OpenEQEditorView::OpenEQEditorView (OpenEQAudioProcessor& p, OpenEQAudioProcesso
     {
         eqCurve.setSelectedBandExternally (bandIndex);
         bandControls.setSelectedBand (bandIndex);
-        bandList.setSelectedBand (bandIndex);
+        bandList.repaint();
         refreshDynamicsStrip();
     };
+    bandList.isBandSelected = [this] (int bandIndex) { return eqCurve.isBandSelected (bandIndex); };
     bandList.onBandEdit = [this] (int bandIndex) { eqCurve.editBandValues (bandIndex); };
 
     eqCurve.onBandSelected = [this] (int bandIndex)
     {
         bandControls.setSelectedBand (bandIndex);
-        bandList.setSelectedBand (bandIndex);
+        bandList.repaint();
         dynamicsPanel.setSelectedBand (bandIndex);
         splitGlobalPanel.setSelectedBand (bandIndex);
         spectralPanel.setSelectedBand (bandIndex);
@@ -537,7 +538,7 @@ OpenEQEditorView::OpenEQEditorView (OpenEQAudioProcessor& p, OpenEQAudioProcesso
         const int next = (eqCurve.getSelectedBand() + delta + OpenEQAudioProcessor::numBands) % OpenEQAudioProcessor::numBands;
         eqCurve.setSelectedBandExternally (next);
         bandControls.setSelectedBand (next);
-        bandList.setSelectedBand (next);
+        bandList.repaint();
         dynamicsPanel.setSelectedBand (next);
         splitGlobalPanel.setSelectedBand (next);
         refreshDynamicsStrip();
@@ -586,6 +587,10 @@ OpenEQEditorView::~OpenEQEditorView()
 
 bool OpenEQEditorView::handleKey (const juce::KeyPress& key)
 {
+    // The graph's keys work without the keyboard focus on the graph: a click on a list card or a band arrow
+    // selects a band but leaves the focus elsewhere.
+    if ((settingsPanel == nullptr || ! settingsPanel->isVisible()) && eqCurve.keyPressed (key))
+        return true;
     if (key.getTextCharacter() == 'c' || key.getTextCharacter() == 'C' || key.isKeyCode (juce::KeyPress::spaceKey))
     {
         floatingInspector.setOpen (! floatingInspector.isOpen());
