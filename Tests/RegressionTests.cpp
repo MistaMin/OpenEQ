@@ -4093,6 +4093,157 @@ static void checkBandSelectionWritesNothing()
     std::cout << "PASS: selecting bands in the dynamics panel and the editor writes no parameter\n";
 }
 
+static void checkDeleteRemovesSelection()
+{
+    // The graph highlighted one band and removed another: a list card, a band arrow, a new band, duplicate and
+    // paste moved the highlight but not the selection that Delete, Backspace and node drags use.
+    using Mods = juce::ModifierKeys;
+    const Mods left (Mods::leftButtonModifier), shiftLeft (Mods::leftButtonModifier | Mods::shiftModifier);
+    const auto key = [] (int code, int mods = 0) { return juce::KeyPress (code, mods, 0); };
+
+    auto processorOwner = std::make_unique<OpenEQAudioProcessor>();
+    auto& processor = *processorOwner;
+    std::unique_ptr<OpenEQAudioProcessorEditor> editor;
+    EQCurveComponent* curve = nullptr;
+    BandListStrip* list = nullptr;
+
+    // Bands 1 to 3 (slots 0 to 2) at 0 dB in a new editor, whatever the last case left.
+    const auto start = [&]
+    {
+        editor.reset();
+        processor.clearAllBands();
+        for (int band = 0; band < 3; ++band)
+        {
+            configureBand (processor, band, FilterType::Bell, 100.0f * std::pow (4.0f, (float) band), 0.0f, 1.0f, 1, (int) StereoMode::Stereo, true);
+            setRaw (processor.apvts, Params::bandShownID (band), 1.0f);
+        }
+        editor = std::make_unique<OpenEQAudioProcessorEditor> (processor);
+        editor->setSize (1500, 860);
+        curve = findDescendant<EQCurveComponent> (*editor);
+        list = findDescendant<BandListStrip> (*editor);
+        require (curve != nullptr && list != nullptr, "Editor curve or band list missing");
+        pumpMessages (40);
+    };
+    const auto nodeAt = [&] (int band)
+    {
+        return juce::Point<float> (EQCurveComponent::frequencyToX (rawValue (processor, Params::bandFreqID (band)), (float) curve->getWidth()),
+                                   EQCurveComponent::dbToY (rawValue (processor, Params::bandGainID (band)), (float) curve->getHeight()));
+    };
+    const auto clickNode = [&] (int band, Mods mods)
+    {
+        const auto at = nodeAt (band);
+        curve->mouseDown (mouseAt (*curve, at.x, at.y, mods));
+        curve->mouseUp (mouseAt (*curve, at.x, at.y, mods));
+    };
+    const auto createBand = [&]
+    {
+        curve->mouseDoubleClick (mouseAt (*curve, (float) curve->getWidth() * 0.8f, (float) curve->getHeight() * 0.25f, left, 2));
+    };
+    const auto clickCard = [&] (int card)
+    {
+        const auto e = mouseAt (*list, 8.0f + 110.0f * (float) card + 50.0f, 40.0f, left);
+        list->mouseDown (e);
+        list->mouseUp (e);
+    };
+    const auto step = [&] (const char* arrow)
+    {
+        auto* button = findButtonByText (*findDescendant<BandControlPanel> (*editor), arrow);
+        require (button != nullptr, "Band arrow missing");
+        button->triggerClick();
+        pumpMessages (30);
+    };
+    const auto usedBands = [&]
+    {
+        std::string used;
+        for (int band = 0; band < OpenEQAudioProcessor::numBands; ++band)
+            if (processor.isBandUsed (band))
+                used += std::to_string (band + 1) + " ";
+        return used;
+    };
+
+    struct Case { const char* name; std::function<void()> choose; const char* left; };
+    const Case cases[] = {
+        { "node", [] {}, "1 3 " },
+        { "new band", [&] { createBand(); }, "1 2 3 " },
+        { "list card", [&] { clickCard (2); }, "1 2 " },
+        { "> arrow", [&] { step (">"); }, "1 2 " },
+        { "< arrow", [&] { step ("<"); }, "2 3 " },
+        { "duplicate", [&] { curve->keyPressed (key ('d', Mods::commandModifier)); }, "1 2 3 " },
+        { "paste after a card", [&] { curve->keyPressed (key ('c', Mods::commandModifier)); clickCard (2); curve->keyPressed (key ('v', Mods::commandModifier)); }, "1 2 " },
+        { "two nodes", [&] { clickNode (2, shiftLeft); }, "1 " },
+        { "card and node", [&] { clickCard (0); clickNode (2, shiftLeft); }, "2 " },
+        { "new band and node", [&] { createBand(); clickNode (0, shiftLeft); }, "2 3 " },
+        { "card after two nodes", [&] { clickNode (2, shiftLeft); clickCard (0); }, "2 3 " },
+    };
+    std::string wrong;
+    int checked = 0;
+    for (const auto& c : cases)
+        for (const int code : { juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey })
+        {
+            start();
+            clickNode (1, left);
+            c.choose();
+            const auto before = usedBands();
+            curve->keyPressed (key (code));
+            ++checked;
+            if (usedBands() != c.left)
+                wrong += std::string ("\n    ") + c.name + ": bands left " + usedBands() + "instead of " + c.left;
+            require (processor.undo() && usedBands() == before, "One undo should bring the removed bands back");
+        }
+
+    // A click on a card or an arrow leaves the keyboard focus outside the graph: the key goes to the editor.
+    for (const int code : { juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey })
+    {
+        start();
+        clickNode (1, left);
+        clickCard (2);
+        editor->keyPressed (key (code));
+        ++checked;
+        if (usedBands() != "1 2 ")
+            wrong += "\n    list card, focus outside the graph: bands left " + usedBands() + "instead of 1 2";
+        require (editor->keyPressed (key ('z', Mods::commandModifier)) && usedBands() == "1 2 3 ", "Undo should work without the focus on the graph");
+    }
+
+    // A drag moves the selected bands and no other, least of all one that has been removed.
+    const auto dragged = [&] (int band, Mods mods)
+    {
+        const auto at = nodeAt (band);
+        std::vector<float> was;
+        for (int i = 0; i < 4; ++i)
+            was.push_back (rawValue (processor, Params::bandGainID (i)));
+        curve->mouseDown (mouseAt (*curve, at.x, at.y, mods));
+        curve->mouseDrag (mouseAt (*curve, at.x, at.y - 40.0f, mods));
+        curve->mouseUp (mouseAt (*curve, at.x, at.y - 40.0f, mods));
+        std::string moved;
+        for (int i = 0; i < 4; ++i)
+            if (rawValue (processor, Params::bandGainID (i)) != was[(size_t) i])
+                moved += std::to_string (i + 1) + " ";
+        return moved;
+    };
+    const auto expectDrag = [&] (const char* name, const std::string& moved, const char* want)
+    {
+        ++checked;
+        if (moved != want)
+            wrong += std::string ("\n    ") + name + ": moved " + moved + "instead of " + want;
+    };
+    start();
+    clickNode (1, left);
+    expectDrag ("drag one of two selected nodes", (clickNode (2, shiftLeft), dragged (1, left)), "2 3 ");
+    start();
+    clickNode (1, left);
+    clickCard (0);
+    expectDrag ("Shift+drag after a card", dragged (2, shiftLeft), "1 3 ");
+    start();
+    createBand();
+    require (processor.undo(), "Undo should remove the new band");
+    expectDrag ("Shift+drag after undoing a new band", dragged (0, shiftLeft), "1 ");
+
+    editor.reset();
+    pumpMessages (20);
+    requireMsg (wrong.empty(), "the bands acted on are not the bands shown as selected:" + wrong);
+    std::cout << "PASS: Delete, Backspace and drags act on the bands shown as selected (" << checked << " cases)\n";
+}
+
 static void checkRelayAddressReuse()
 {
     // The relay compared raw pointers, so a new instance created at a destroyed target's address received
@@ -6186,6 +6337,7 @@ int main (int argc, char** argv)
     run ("relay-address-reuse", checkRelayAddressReuse);
     run ("dynamics-click-rebuild", checkDynamicsClickRebuild);
     run ("band-select-no-writes", checkBandSelectionWritesNothing);
+    run ("delete-selection", checkDeleteRemovesSelection);
     run ("phase-modes", checkPhaseModes);
     run ("settings-isolation", checkSettingsIsolation);
     run ("preset-load-failure", checkPresetLoadFailure);
