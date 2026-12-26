@@ -344,6 +344,159 @@ fn inspector_tabs_constant_height_and_band_navigation() {
     assert!(!ed.is_settings_open(), "Escape");
 }
 
+/// Lets the nodes ease to their values (60 ms), then paints.
+fn settle(ed: &mut OpenEqEditor) {
+    for _ in 0..60 {
+        ed.tick(1.0 / 60.0);
+    }
+    frame(ed);
+}
+
+/// Where the node of band `b` is drawn, at the default 30 dB display range.
+fn node(ed: &OpenEqEditor, sh: &Shared, b: usize) -> (f32, f32) {
+    let (v, p) = (sh.all_values(), ed.plot_bounds());
+    (p.0 + p.2 * (v[bp(b, bk::FREQ)] / 20.0).log10() / 3.0, p.1 + p.3 * (0.5 - v[bp(b, bk::GAIN)] / 60.0))
+}
+
+fn click_node(ed: &mut OpenEqEditor, sh: &Shared, b: usize, modifiers: Modifiers) {
+    let (x, y) = node(ed, sh, b);
+    ed.modifiers_changed(modifiers);
+    ed.mouse_down(x, y, 1);
+    ed.mouse_up(x, y);
+    ed.modifiers_changed(Modifiers::NONE);
+    settle(ed);
+}
+
+/// Double-clicks empty graph space, which creates a band there.
+fn create_band(ed: &mut OpenEqEditor) {
+    let (x, y) = empty_graph_point(ed);
+    for clicks in [1, 2] {
+        ed.mouse_down(x, y, clicks);
+        ed.mouse_up(x, y);
+    }
+    settle(ed);
+}
+
+const SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::NONE };
+const COMMAND: Modifiers = Modifiers { command: true, ..Modifiers::NONE };
+
+/// Delete and Backspace remove the bands shown as selected, however they were chosen. Every case
+/// starts with bands 1 to 3 (0 to 2 here) and a click on band 2's node.
+#[test]
+fn delete_removes_the_bands_shown_as_selected() {
+    if in_child("delete_removes_the_bands_shown_as_selected") {
+        return;
+    }
+    type Choose = fn(&mut OpenEqEditor, &Shared);
+    let cases: [(&str, Choose, &[usize]); 14] = [
+        ("node", |_, _| {}, &[1]),
+        ("new band", |ed, _| create_band(ed), &[3]),
+        ("+ key", |ed, _| click(ed, B_BAND_ADD), &[3]),
+        ("strip pill", |ed, _| click(ed, B_BAND_PILL0 + 2), &[2]),
+        ("Right key", |ed, _| key(ed, Key::Right), &[2]),
+        ("Left key", |ed, _| key(ed, Key::Left), &[0]),
+        ("duplicate", |ed, _| { ed.key_down(Key::Char('d'), COMMAND); }, &[3]),
+        ("paste after a pill", |ed, _| {
+            ed.key_down(Key::Char('c'), COMMAND);
+            click(ed, B_BAND_PILL0 + 2);
+            ed.key_down(Key::Char('v'), COMMAND);
+        }, &[2]),
+        ("right-click", |ed, sh| {
+            let (x, y) = node(ed, sh, 2);
+            ed.right_mouse_down(x, y);
+            key(ed, Key::Escape);
+        }, &[2]),
+        ("two nodes", |ed, sh| click_node(ed, sh, 2, SHIFT), &[1, 2]),
+        ("all nodes", |ed, sh| {
+            click_node(ed, sh, 2, SHIFT);
+            click_node(ed, sh, 0, SHIFT);
+        }, &[0, 1, 2]),
+        ("pill and node", |ed, sh| {
+            click(ed, B_BAND_PILL0);
+            click_node(ed, sh, 2, SHIFT);
+        }, &[0, 2]),
+        ("new band and node", |ed, sh| {
+            create_band(ed);
+            click_node(ed, sh, 0, SHIFT);
+        }, &[0, 3]),
+        ("pill after two nodes", |ed, sh| {
+            click_node(ed, sh, 2, SHIFT);
+            click(ed, B_BAND_PILL0);
+        }, &[0]),
+    ];
+    let mut wrong = Vec::new();
+    for (name, choose, want) in cases {
+        for k in [Key::Delete, Key::Backspace] {
+            let plugin = OpenEQ::default();
+            let sh = shared(&plugin);
+            let mut ed = open(&plugin, 1500, 860);
+            settle(&mut ed);
+            click_node(&mut ed, &sh, 1, Modifiers::NONE);
+            choose(&mut ed, &sh);
+            settle(&mut ed);
+            let before = used_bands(&sh);
+            assert_eq!(ed.selected_bands(), want, "{name}: shown as selected");
+            key(&mut ed, k);
+            let after = used_bands(&sh);
+            let gone: Vec<usize> = before.iter().copied().filter(|b| !after.contains(b)).collect();
+            if gone != want {
+                wrong.push(format!("{name}, {k:?}: removed {gone:?}, selected {want:?}"));
+            }
+            ed.key_down(Key::Char('z'), COMMAND);
+            settle(&mut ed);
+            assert_eq!(used_bands(&sh), before, "{name}, {k:?}: one undo brings the bands back");
+            let shown = ed.selected_bands();
+            key(&mut ed, k);
+            let left: Vec<usize> = before.iter().copied().filter(|b| !shown.contains(b)).collect();
+            assert_eq!(used_bands(&sh), left, "{name}, {k:?}: again after the undo, with {shown:?} selected");
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A drag moves the selected bands and no other, least of all one that has been removed.
+#[test]
+fn drag_moves_the_bands_shown_as_selected() {
+    if in_child("drag_moves_the_bands_shown_as_selected") {
+        return;
+    }
+    let plugin = OpenEQ::default();
+    let sh = shared(&plugin);
+    let mut ed = open(&plugin, 1500, 860);
+    settle(&mut ed);
+    let drag = |ed: &mut OpenEqEditor, b: usize, modifiers: Modifiers| -> Vec<usize> {
+        let ((x, y), was) = (node(ed, &sh, b), sh.all_values());
+        ed.modifiers_changed(modifiers);
+        ed.mouse_down(x, y, 1);
+        ed.mouse_move(x + 20.0, y - 40.0);
+        ed.mouse_up(x + 20.0, y - 40.0);
+        ed.modifiers_changed(Modifiers::NONE);
+        settle(ed);
+        let now = sh.all_values();
+        (0..NUM_BANDS).filter(|&i| [bk::FREQ, bk::GAIN].iter().any(|&k| now[bp(i, k)] != was[bp(i, k)])).collect()
+    };
+    // A pill replaces the pair the nodes selected; a click on one of a pair keeps both.
+    assert_eq!(drag(&mut ed, 1, Modifiers::NONE), [1]);
+    assert_eq!(drag(&mut ed, 2, SHIFT), [1, 2]);
+    assert_eq!(drag(&mut ed, 1, Modifiers::NONE), [1, 2]);
+    assert_eq!(ed.selected_bands(), [1, 2]);
+    click(&mut ed, B_BAND_PILL0 + 1);
+    assert_eq!(drag(&mut ed, 1, Modifiers::NONE), [1]);
+    // A new band is dragged alone, and stays put once undo has removed it.
+    create_band(&mut ed);
+    assert_eq!(drag(&mut ed, 3, SHIFT), [3]);
+    for _ in 0..2 {
+        ed.key_down(Key::Char('z'), COMMAND);
+    }
+    settle(&mut ed);
+    assert_eq!(used_bands(&sh), [0, 1, 2]);
+    assert_eq!(drag(&mut ed, 0, SHIFT), [0]);
+    // The band the remove key goes on to was not chosen: it stays when another is dragged.
+    click(&mut ed, B_BAND_DEL);
+    assert_eq!(ed.selected_bands(), [1]);
+    assert_eq!(drag(&mut ed, 2, SHIFT), [2]);
+}
+
 #[test]
 fn popovers_toggle_and_dismiss() {
     if in_child("popovers_toggle_and_dismiss") {

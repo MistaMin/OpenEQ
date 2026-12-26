@@ -296,6 +296,11 @@ impl OpenEqEditor {
         self.graph.selected
     }
 
+    /// The used bands the editor marks as selected.
+    pub fn selected_bands(&self) -> Vec<usize> {
+        (0..NUM_BANDS).filter(|&i| controller::is_band_used(&self.values, i) && self.graph.is_selected(i)).collect()
+    }
+
     pub fn button_center(&self, id: i32) -> Option<(f32, f32)> {
         let s = self.gui_scale;
         self.regions
@@ -439,7 +444,18 @@ impl OpenEqEditor {
     }
 
     fn select_band(&mut self, b: usize) {
-        self.graph.selected = b.min(NUM_BANDS - 1);
+        self.graph.select_only(b.min(NUM_BANDS - 1));
+        self.selection_changed();
+    }
+
+    /// Shows band `b` where the user picked none, as a new editor does: Shift+click then starts a
+    /// selection without it.
+    fn show_band(&mut self, b: usize) {
+        self.select_band(b);
+        self.graph.clear_selection();
+    }
+
+    fn selection_changed(&mut self) {
         if self.listen {
             if let Some(sh) = &self.ctl {
                 sh.set_detector_audition(true, self.graph.selected as i32);
@@ -503,7 +519,7 @@ impl OpenEqEditor {
         let events = std::mem::take(&mut self.pending_events);
         for e in events {
             match e {
-                graph::Event::Selected(b) => self.select_band(b),
+                graph::Event::Selected => self.selection_changed(),
                 graph::Event::BandMenu(b, x, y) => self.open_band_menu(b, x, y),
                 graph::Event::GrabToggle => {
                     let armed = !self.graph.grab_armed;

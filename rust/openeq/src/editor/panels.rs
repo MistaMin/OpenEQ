@@ -116,7 +116,7 @@ fn paint_band_strip(ed: &mut OpenEqEditor, s: &mut Scene, ui: &mut Ui, r: R) {
     for (k, &i) in used.iter().enumerate() {
         let chip = (clip.0 + k as f32 * step - ed.band_strip_scroll, clip.1, CHIP_W, clip.3);
         if chip.0 + chip.2 > clip.0 && chip.0 < clip.0 + clip.2 {
-            ui.band_chip(s, chip, i + 1, &fmt::frequency(ed.v(bp(i, bk::FREQ))), theme::band_colour(i), ed.v(bp(i, bk::ACTIVE)) > 0.5, i == ed.graph.selected, ed.v(bp(i, bk::DYN_ON)) > 0.5, ed.v(bp(i, bk::SPLIT_ON)) > 0.5, B_BAND_PILL0 + i as i32, "Click to select band, right-click for band menu");
+            ui.band_chip(s, chip, i + 1, &fmt::frequency(ed.v(bp(i, bk::FREQ))), theme::band_colour(i), ed.v(bp(i, bk::ACTIVE)) > 0.5, ed.graph.is_selected(i), ed.v(bp(i, bk::DYN_ON)) > 0.5, ed.v(bp(i, bk::SPLIT_ON)) > 0.5, B_BAND_PILL0 + i as i32, "Click to select band, right-click for band menu");
         }
     }
     s.pop_clip();
@@ -533,7 +533,7 @@ fn paint_list(ed: &OpenEqEditor, s: &mut Scene, ui: &mut Ui, body: R) {
         let ink = if active { ink_on(col) } else { p.text_std };
         gfx::fill_round(s, (r.0, r.1, r.2, 20.0), 5.0, head);
         gfx::fill(s, (r.0, r.1 + 12.0, r.2, 8.0), head);
-        let selected = i == ed.graph.selected;
+        let selected = ed.graph.is_selected(i);
         let drop = ed.list_drop == Some(k);
         gfx::stroke_round(s, r, 5.0, if selected { p.text_bright } else if drop { col } else { p.border_subtle }, if selected || drop { 1.6 } else { 1.0 });
         gfx::text(s, (r.0 + 6.0, r.1, r.2 - 28.0, 20.0), &format!("{}  {}", i + 1, FILTER_TYPES[ty as usize]), 10.0, ink, Align::Left);

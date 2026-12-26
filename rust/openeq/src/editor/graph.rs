@@ -112,7 +112,8 @@ pub trait Ctx {
 /// Events the editor handles after a mouse or key call.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    Selected(usize),
+    /// The graph changed which bands are selected.
+    Selected,
     BandMenu(usize, f32, f32),
     GrabToggle,
     TextEntry { band: usize, rect: R, text: String },
@@ -141,7 +142,9 @@ pub struct Graph {
     pub rect: R,
     bands: [BandState; NUM_BANDS],
     any_solo: bool,
+    /// The band the panels and one-band commands act on.
     pub selected: usize,
+    /// Every selected band, `selected` among them; empty until one is chosen, which leaves `selected` alone.
     selection: Vec<usize>,
     dragging: Option<(usize, DragKind)>,
     drag_gesture: bool,
@@ -701,7 +704,7 @@ impl Graph {
                 gfx::ellipse(s, gfx::circle_r(cx, cy, radius), if dark_ink { p.scope_fill } else { p.graph_background });
                 gfx::stroke_ellipse(s, gfx::circle_r(cx, cy, radius - 0.75), mul_alpha(col, 1.6), 1.5);
             }
-            if selected {
+            if self.is_selected(i) {
                 gfx::stroke_ellipse(s, gfx::circle_r(cx, cy, radius + 3.0), alpha(ink, 0.95), 1.25);
             }
             if settings::show_band_numbers() {
@@ -780,9 +783,25 @@ impl Graph {
         s.pop_clip();
     }
 
-    fn select(&mut self, i: usize, ev: &mut Vec<Event>) {
+    /// Whether band `i` is selected: what Delete removes and a drag moves, and what the editor marks.
+    pub fn is_selected(&self, i: usize) -> bool {
+        i == self.selected || self.selection.contains(&i)
+    }
+
+    /// Selects band `i` and no other.
+    pub fn select_only(&mut self, i: usize) {
         self.selected = i;
-        ev.push(Event::Selected(i));
+        self.selection = vec![i];
+    }
+
+    /// Leaves only `selected`, as a band nobody chose.
+    pub fn clear_selection(&mut self) {
+        self.selection.clear();
+    }
+
+    fn select(&mut self, i: usize, ev: &mut Vec<Event>) {
+        self.select_only(i);
+        ev.push(Event::Selected);
     }
 
     pub fn mouse_down(&mut self, ctx: &mut dyn Ctx, x: f32, y: f32, mods: Modifiers, right: bool, ev: &mut Vec<Event>) {
@@ -806,7 +825,6 @@ impl Graph {
                 }
                 if (mods.ctrl || mods.command) && settings::ctrl_right_click_deletes_band() {
                     self.select(band, ev);
-                    self.selection = vec![band];
                     self.remove_selected(ctx);
                     return;
                 }
@@ -878,17 +896,17 @@ impl Graph {
             }
         }
         if let Some((band, kind)) = hit {
-            if kind == DragKind::Center {
-                if mods.shift {
-                    if !self.selection.contains(&band) {
-                        self.selection.push(band);
-                    }
-                } else if !self.selection.contains(&band) {
-                    self.selection = vec![band];
-                }
-            } else {
-                self.selection = vec![band];
+            // A band removed since it was selected must not be dragged along unseen.
+            let bands = &self.bands;
+            self.selection.retain(|&i| bands[i].shown || bands[i].active);
+            if kind != DragKind::Center || !(mods.shift || self.selection.contains(&band)) {
+                self.selection.clear();
             }
+            if !self.selection.contains(&band) {
+                self.selection.push(band);
+            }
+            self.selected = band;
+            ev.push(Event::Selected);
             self.dragging = Some((band, kind));
             for i in 0..NUM_BANDS {
                 self.origin_freq[i] = self.bands[i].frequency;
@@ -903,7 +921,6 @@ impl Graph {
                 DragKind::Tail => self.origin_tail,
                 DragKind::Center => 0.0,
             };
-            self.select(band, ev);
             ctx.begin(match kind {
                 DragKind::Transient => "Edit Transient Gain",
                 DragKind::Tail => "Edit Tail Gain",

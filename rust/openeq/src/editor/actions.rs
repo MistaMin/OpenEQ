@@ -455,7 +455,7 @@ impl OpenEqEditor {
     fn factory(&mut self, index: usize) {
         let e = controller::factory_preset(&self.values, index);
         self.apply_batch("Load Preset", e);
-        self.select_band(0);
+        self.show_band(0);
     }
 
     pub(super) fn load_preset_file(&mut self, p: &std::path::Path) {
@@ -746,7 +746,7 @@ impl OpenEqEditor {
                     let e = controller::remove_bands(&self.values, &[b]);
                     self.apply_batch("Remove Band", e);
                     let next = (0..NUM_BANDS).find(|&i| controller::is_band_used(&self.values, i)).unwrap_or(0);
-                    self.select_band(next);
+                    self.show_band(next);
                 }
             }
             B_RANGE => {
