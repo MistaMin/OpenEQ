@@ -167,7 +167,7 @@ Mouse:
 - **Double-click empty space:** creates a band in the first free slot at that frequency and gain. Its stereo mode follows the "New band stereo mode" setting.
 - **Double-click a node:** type a frequency and gain, for example `2.5k -3` or `800 Hz 4 dB`.
 - **Drag a node:** frequency and gain. Shift drags at about 15% of the speed. With several bands selected, all move together.
-- **Shift+click:** adds a node to the selection.
+- **Shift+click:** adds a node to the selection. Every selected node has a ring.
 - **Mouse wheel over a node:** changes Q (bands that use Q). The direction follows the wheel settings.
 - **Alt+click and hold a node:** auditions the band while held: you hear a band-pass at its frequency (for a high or low pass, the part it removes).
 - **Alt+wheel over empty space:** tilts the analyzer display, -12 to +12 dB per octave around the pivot set in Settings. Display only, not saved; the FFT menu offers "Reset Display Tilt" while a tilt is active.
