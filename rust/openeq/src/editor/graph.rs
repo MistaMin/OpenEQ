@@ -467,7 +467,8 @@ impl Graph {
             k += 1;
         }
         gfx::grid_hline(s, ox, ox + w, oy + db_to_y(0.0, h).floor(), alpha(grid, 0.26));
-        let label = alpha(grid, 0.6);
+        // Light panels: 0.6 of the dark grid ink measured 3.7:1 against the panel (below 4.5:1 for 10.5 px text).
+        let label = if dark_ink { alpha(grid, 0.8) } else { alpha(grid, 0.6) };
         for f in [20.0f32, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0] {
             let x = frequency_to_x(f, w);
             let t = if f >= 1000.0 { format!("{}k", (f / 1000.0) as i32) } else { (f as i32).to_string() };
