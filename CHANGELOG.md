@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Built on OpenPluginSDK 25de1de. Parameters and saved sessions are unchanged.
+- Fix: in the linear-phase modes the sound could drop out for a moment when two new filters came close together, mostly at the start of a VST3 render. The filter thread could overwrite the filter that was still playing.
+- Fix: in a linear-phase mode, a CLAP render with Render Quality Low or Maximum lost its first sound, and the rest came at the wrong time.
 - VST3: an offline render starts on the session's settings, and no unprocessed input gets into it.
 - CLAP: automating the processing mode or Lookahead no longer lets unprocessed input into a render. In an offline render the host learns of the new latency only after the render, so the sound after the change stays shifted by the difference (43 ms from Zero Latency to Linear Phase at Medium quality and 48 kHz) until its end.
 - Windows and Linux: a control's hover highlight and tooltip clear when the pointer leaves the editor.
