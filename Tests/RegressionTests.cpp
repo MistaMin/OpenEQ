@@ -6143,6 +6143,138 @@ static void checkOfflineLinearPhaseStart()
     std::cout << "PASS: an offline linear-phase render starts with the session's filter\n";
 }
 
+static void checkRenderQualityLatency()
+{
+    // Render Quality gives a render a delay of its own. The host has to know it before the first block of the render, and
+    // the old one again before playback goes on. The render must be the one that the same normal quality gives.
+    struct Head : juce::AudioPlayHead
+    {
+        juce::int64 time = 0;
+        juce::Optional<PositionInfo> getPosition() const override
+        {
+            PositionInfo info;
+            info.setIsPlaying (true);
+            info.setTimeInSamples (time);
+            return info;
+        }
+    } head;
+    struct Listener : juce::AudioProcessorListener
+    {
+        int changes = 0;
+        void audioProcessorParameterChanged (juce::AudioProcessor*, int, float) override {}
+        void audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails& details) override { changes += details.latencyChanged ? 1 : 0; }
+    };
+
+    struct Setup { int mode, quality, renderQuality; bool oversample; int renderOversample; };
+    // Two passes of playback, render and playback; returns the last render and the latencies told before each render.
+    const auto run = [&] (const Setup& setup, bool reprepare, const std::string& name, std::array<int, 2>& told)
+    {
+        auto owner = std::make_unique<OpenEQAudioProcessor>();
+        auto& p = *owner;
+        Listener listener;
+        setRaw (p.apvts, "processingMode", (float) setup.mode);
+        setRaw (p.apvts, "linearPhaseQuality", (float) setup.quality);
+        setRaw (p.apvts, "renderQuality", (float) setup.renderQuality);
+        setRaw (p.apvts, "oversample2x", setup.oversample ? 1.0f : 0.0f);
+        setRaw (p.apvts, "renderOversample", (float) setup.renderOversample);
+        setRaw (p.apvts, Params::bandActiveID (0), 1.0f);
+        setRaw (p.apvts, Params::bandFreqID (0), 1000.0f);
+        setRaw (p.apvts, Params::bandGainID (0), 12.0f);
+        p.setPlayHead (&head);
+        prepareStereo (p, 48000.0, 512);
+        juce::AudioBuffer<float> silence (2, 512);
+        silence.clear();
+        process (p, silence);
+        p.addListener (&listener);
+
+        const auto play = [&] (int blocks, const std::string& what)
+        {
+            const int latency = p.getLatencySamples();
+            listener.changes = 0;
+            juce::AudioBuffer<float> out (2, blocks * 512), buffer (2, 512);
+            for (int block = 0; block < blocks; ++block)
+            {
+                head.time = block * 512;
+                fillTone (buffer, 48000.0, 1000.0, 0.1f, block * 512, Tone::Centered);
+                process (p, buffer);
+                requireMsg (p.getReportedLatencySamples() == latency && listener.changes == 0,
+                            name + ", " + what + ": the host was told " + std::to_string (latency) + " samples, but block "
+                                + std::to_string (block) + " has " + std::to_string (p.getReportedLatencySamples()));
+                for (int channel = 0; channel < 2; ++channel)
+                    out.copyFrom (channel, block * 512, buffer, channel, 0, 512);
+            }
+            return out;
+        };
+
+        juce::AudioBuffer<float> render;
+        const int playbackLatency = p.getLatencySamples();
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            play (4, "playback");
+            p.setNonRealtime (true);
+            told[(size_t) pass] = p.getLatencySamples();
+            if (reprepare)
+                prepareStereo (p, 48000.0, 512);
+            render = play (40, "render");
+            p.setNonRealtime (false);
+            requireMsg (p.getLatencySamples() == playbackLatency, name + ": after the render the host was not told the playback latency");
+            prepareStereo (p, 48000.0, 512);
+        }
+        play (4, "playback after the render");
+        p.removeListener (&listener);
+        p.setPlayHead (nullptr);
+        return render;
+    };
+
+    const auto check = [&] (const Setup& setup)
+    {
+        // The same render from the normal settings alone.
+        const Setup plain { setup.mode, setup.renderQuality > 0 ? setup.renderQuality - 1 : setup.quality, 0,
+                            setup.renderOversample == 0 ? setup.oversample : setup.renderOversample == 2, 0 };
+        const std::string name = "mode " + std::to_string (setup.mode) + ", quality " + std::to_string (setup.quality) + ", render quality "
+                               + std::to_string (setup.renderQuality) + (setup.oversample ? ", 2x" : "")
+                               + ", render oversampling " + std::to_string (setup.renderOversample);
+        std::array<int, 2> expected {}, told {};
+        const auto reference = run (plain, true, name + ", reference", expected);
+        if (! plain.oversample)
+            requireMsg (expected[0] == (setup.mode == 0 || setup.mode == 4 ? 0 : 1024 << plain.quality), name + ": wrong reference latency");
+        for (const bool reprepare : { true, false })
+        {
+            const auto render = run (setup, reprepare, name + (reprepare ? "" : ", not prepared again"), told);
+            requireMsg (told == expected, name + ": the host was told " + std::to_string (told[0]) + " samples before the render, not "
+                                              + std::to_string (expected[0]));
+            float difference = 0.0f;
+            for (int channel = 0; channel < 2; ++channel)
+                for (int i = 0; i < render.getNumSamples(); ++i)
+                    difference = juce::jmax (difference, std::abs (render.getSample (channel, i) - reference.getSample (channel, i)));
+            requireMsg (difference < 1.0e-6f, name + ": the render differs from one at the same normal quality by " + std::to_string (difference));
+        }
+    };
+
+    for (int renderQuality = 0; renderQuality <= 4; ++renderQuality)
+        for (int mode = 1; mode <= 4; ++mode)
+            check ({ mode, 1, renderQuality, false, 0 });
+    check ({ 1, 0, 4, false, 0 });
+    check ({ 1, 3, 1, false, 0 });
+    check ({ 1, 1, 4, true, 0 });
+    check ({ 1, 1, 1, false, 2 });
+    check ({ 0, 1, 0, false, 2 });
+    check ({ 1, 1, 0, true, 1 });
+
+    // A render right after loading, as from a command line: prepare itself tells the host.
+    for (int renderQuality = 0; renderQuality <= 4; ++renderQuality)
+    {
+        auto owner = std::make_unique<OpenEQAudioProcessor>();
+        setRaw (owner->apvts, "processingMode", 1.0f);
+        setRaw (owner->apvts, "renderQuality", (float) renderQuality);
+        owner->setNonRealtime (true);
+        prepareStereo (*owner, 48000.0, 512);
+        requireMsg (owner->getLatencySamples() == 1024 << owner->effectiveLinearPhaseQuality(),
+                    "render quality " + std::to_string (renderQuality) + ": prepare did not tell the host the latency of the render");
+    }
+    std::cout << "PASS: the host knows the latency of a render before it starts, at every Render Quality\n";
+}
+
 static void checkAuditFixes()
 {
     auto owner = std::make_unique<OpenEQAudioProcessor>();
@@ -6497,6 +6629,7 @@ int main (int argc, char** argv)
     run ("oversampling-live", checkOversamplingFollowsRunningSettings);
     run ("offline-restart", checkOfflineRestartClearsState);
     run ("offline-lp-start", checkOfflineLinearPhaseStart);
+    run ("render-quality-latency", checkRenderQualityLatency);
     run ("gui-scale", checkGuiScaleFillsWindow);
     run ("theme-shots", captureThemes);
 

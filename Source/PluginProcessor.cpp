@@ -499,6 +499,7 @@ void OpenEQAudioProcessor::prepareToPlay (double hostRate, int blockSize)
 
     publishAppliedGraph (params, anySolo);
     prepared = true;
+    reportWantedLatency();
 }
 
 void OpenEQAudioProcessor::releaseResources()
@@ -1282,6 +1283,43 @@ void OpenEQAudioProcessor::setNonRealtime (bool isNonRealtime) noexcept
 
     // shortcut: a host that switches offline on its audio thread gets the render oversampling at its next prepare.
     reprepareIfOversamplingChanged();
+
+    // The render settings can have a delay of their own. The host has to know it before the render starts: told by the
+    // first block, it corrects the timing, or restarts the plugin, in the middle of the file.
+    auto* manager = juce::MessageManager::getInstanceWithoutCreating();
+    if (prepared && (manager == nullptr || manager->isThisTheMessageThread()))
+        reportWantedLatency();
+}
+
+void OpenEQAudioProcessor::reportWantedLatency()
+{
+    // Not for the audio thread. This only tells the host; the next block latches the same configuration.
+    std::array<BandParameterState, numBands> params;
+    readAllBandParameters (params);
+    bool anySolo = false;
+    bool anySplit = otherSlotSplit.load();
+    for (const auto& band : params)
+    {
+        anySolo = anySolo || (band.active && band.solo);
+        anySplit = anySplit || (band.active && band.splitOn);
+    }
+
+    const auto config = readLatencyConfig (params, anySolo);
+    int latency = config.lookahead;
+    if (config.mode == 0 && anySplit)
+        latency += splitSeparator.getLatencySamples();
+    if (config.mode != 0 && config.mode != 4) // Analog ZL has no delay
+        latency += LinearPhaseEngine::latencyForOrder (config.lpOrder);
+    if (config.drive)
+        latency += saturator.getLatencySamples();
+    if (config.spectral)
+        latency += spectral.getLatencySamples();
+    setLatencySamples (toHostLatency (latency));
+}
+
+int OpenEQAudioProcessor::toHostLatency (int internalSamples) const
+{
+    return oversampling ? (int) std::ceil (oversampler->getLatencyInSamples()) + (internalSamples + 1) / 2 : internalSamples;
 }
 
 void OpenEQAudioProcessor::reprepareIfOversamplingChanged()
@@ -1811,14 +1849,11 @@ void OpenEQAudioProcessor::processCore (juce::AudioBuffer<float>& buffer, int nu
 
     // Internal samples drive the processing. The host sees the same delay in host samples.
     reportedLatency = latency;
-    const int baseLatency = oversampling
-        ? (int) std::ceil (oversampler->getLatencyInSamples()) + (latency + 1) / 2
-        : latency;
-    if (baseLatency != reportedLatencyBase)
-    {
-        reportedLatencyBase = baseLatency;
+    const int baseLatency = toHostLatency (latency);
+    reportedLatencyBase = baseLatency;
+    // Before a render the host already knows the delay that the pending change will bring.
+    if (! latencySwitchPending && baseLatency != getLatencySamples())
         setLatencySamples (baseLatency);
-    }
 
     for (int offset = 0; offset < numSamples;)
     {

@@ -466,6 +466,8 @@ private:
     int lastImpulsePadding = -1;
     bool nonRealtime = false;
     bool wantedOversampling() const noexcept;
+    void reportWantedLatency();
+    int toHostLatency (int internalSamples) const;
     void processCore (juce::AudioBuffer<float>& buffer, int numSamples, const float* scLeft, const float* scRight);
     int lookaheadSamples = 0;
     int ioChannels = 2;
