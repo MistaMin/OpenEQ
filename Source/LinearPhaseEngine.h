@@ -81,6 +81,8 @@ public:
     /** Target of the kernel now published, as a Target value. It changes when the worker finishes a design. */
     int getPublishedTarget() const noexcept { return publishedTarget.load(); }
     juce::uint64 getCompletedDesigns() const noexcept { return completedDesigns.load(); }
+    /** True once the kernel for the last accepted request is published. */
+    bool isSettled() const noexcept { return ! dirty.load(); }
 
 private:
     static constexpr int qualityCount = 4;

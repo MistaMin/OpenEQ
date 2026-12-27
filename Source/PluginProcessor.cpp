@@ -1361,6 +1361,18 @@ void OpenEQAudioProcessor::submitLinearPhaseRequest (const std::array<BandParame
     }
 }
 
+void OpenEQAudioProcessor::waitForLinearPhaseKernel (const std::array<BandParameterState, numBands>& params, bool anySolo)
+{
+    // Offline only. Two seconds at most; a design takes some milliseconds. After that the render goes on without it.
+    const auto start = juce::Time::getMillisecondCounter();
+    while ((curveSubmitPending || ! linearPhaseEngine.isSettled()) && juce::Time::getMillisecondCounter() - start < 2000)
+    {
+        juce::Thread::sleep (1);
+        if (curveSubmitPending)
+            submitLinearPhaseRequest (params, anySolo);
+    }
+}
+
 void OpenEQAudioProcessor::publishAppliedGraph (const std::array<BandParameterState, numBands>& params, bool anySolo)
 {
     ResponseModel::GraphSnapshot snapshot;
@@ -1766,6 +1778,9 @@ void OpenEQAudioProcessor::processCore (juce::AudioBuffer<float>& buffer, int nu
         lastCurveHash = 0; // force a resubmit so the kernel is rebuilt with the new window
     }
     submitLinearPhaseRequest (params, anySolo);
+    // The first block of a render: without the wait it would play flat until the filter thread is done.
+    if (nonRealtime && linearPhase && ! wasPrimed)
+        waitForLinearPhaseKernel (params, anySolo);
 
     lookaheadSamples = latched.lookahead;
     int latency = lookaheadSamples + splitDelaySamples;

@@ -9,6 +9,7 @@
 - CLAP: automating the processing mode or Lookahead no longer lets unprocessed input into a render. In an offline render the host learns of the new latency only after the render, so the sound after the change stays shifted by the difference (43 ms from Zero Latency to Linear Phase at Medium quality and 48 kHz) until its end.
 - Windows and Linux: a control's hover highlight and tooltip clear when the pointer leaves the editor.
 - 1.0.3 (the JUCE source in `Source/`): Fix: in the linear-phase modes the sound could drop out for a moment when two new filters were ready before the next block of sound. The filter thread could overwrite the filter that was still playing.
+- 1.0.3 (the JUCE source in `Source/`): Fix: a render in a linear-phase mode started with the EQ off for a moment, in the VST3 always for a different time. It now starts with the session's filter; the wait for it is limited to two seconds. Playback does not wait.
 
 ## 1.2.0
 

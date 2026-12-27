@@ -6072,6 +6072,77 @@ static void checkOfflineRestartClearsState()
     std::cout << "PASS: a restarted offline render matches the first\n";
 }
 
+static void checkOfflineLinearPhaseStart()
+{
+    // The host writes a setting and renders at once, so the first block itself asks for the filter. The render must
+    // sound like one that starts again later, when that filter has long been ready.
+    struct Head : juce::AudioPlayHead
+    {
+        juce::int64 time = 0;
+        juce::Optional<PositionInfo> getPosition() const override
+        {
+            PositionInfo info;
+            info.setIsPlaying (true);
+            info.setTimeInSamples (time);
+            return info;
+        }
+    } head;
+
+    const auto check = [&] (int mode, int quality, int renderQuality, bool oversampled)
+    {
+        const std::string name = "mode " + std::to_string (mode) + ", quality " + std::to_string (quality)
+                               + ", render quality " + std::to_string (renderQuality) + (oversampled ? ", 2x" : "");
+        auto owner = std::make_unique<OpenEQAudioProcessor>();
+        auto& p = *owner;
+        setRaw (p.apvts, "processingMode", (float) mode);
+        setRaw (p.apvts, "linearPhaseQuality", (float) quality);
+        setRaw (p.apvts, "renderQuality", (float) renderQuality);
+        setRaw (p.apvts, "oversample2x", oversampled ? 1.0f : 0.0f);
+        setRaw (p.apvts, Params::bandActiveID (0), 1.0f);
+        setRaw (p.apvts, Params::bandFreqID (0), 1000.0f);
+        p.setNonRealtime (true);
+        p.setPlayHead (&head);
+        prepareStereo (p, 48000.0, 512);
+        setRaw (p.apvts, Params::bandGainID (0), 12.0f);
+        const int length = 2048 << p.effectiveLinearPhaseQuality();
+        const auto render = [&]
+        {
+            const int blocks = 2 * length / 512 + 4; // past the delay and the handoff to a late filter
+            juce::AudioBuffer<float> out (2, blocks * 512), buffer (2, 512);
+            for (int block = 0; block < blocks; ++block)
+            {
+                head.time = block * 512;
+                fillTone (buffer, 48000.0, 1000.0, 0.1f, block * 512, Tone::Centered);
+                process (p, buffer);
+                for (int channel = 0; channel < 2; ++channel)
+                    out.copyFrom (channel, block * 512, buffer, channel, 0, 512);
+            }
+            return out;
+        };
+        const auto first = render();
+        juce::Thread::sleep (300);
+        const auto second = render();
+        p.setPlayHead (nullptr);
+
+        float difference = 0.0f;
+        for (int channel = 0; channel < 2; ++channel)
+            for (int i = 0; i < first.getNumSamples(); ++i)
+                difference = juce::jmax (difference, std::abs (first.getSample (channel, i) - second.getSample (channel, i)));
+        requireMsg (difference < 1.0e-6f, name + ": the render did not start with the session's filter, off by " + std::to_string (difference));
+        const float level = second.getMagnitude (second.getNumSamples() - 1024, 1024);
+        requireMsg (level > 0.38f && level < 0.42f, name + ": the band's 12 dB are not in the render, level " + std::to_string (level));
+    };
+
+    for (int mode = 1; mode <= 4; ++mode)
+        check (mode, 1, 0, false);
+    for (int quality : { 0, 2, 3 })
+        check (1, quality, 0, false);
+    check (1, 1, 1, false); // Render Quality Low
+    check (1, 1, 4, false); // Render Quality Maximum
+    check (1, 1, 0, true);
+    std::cout << "PASS: an offline linear-phase render starts with the session's filter\n";
+}
+
 static void checkAuditFixes()
 {
     auto owner = std::make_unique<OpenEQAudioProcessor>();
@@ -6425,6 +6496,7 @@ int main (int argc, char** argv)
     run ("digital-plus-live", checkDigitalPlusLive);
     run ("oversampling-live", checkOversamplingFollowsRunningSettings);
     run ("offline-restart", checkOfflineRestartClearsState);
+    run ("offline-lp-start", checkOfflineLinearPhaseStart);
     run ("gui-scale", checkGuiScaleFillsWindow);
     run ("theme-shots", captureThemes);
 
