@@ -89,7 +89,7 @@ private:
     static constexpr int maxFft = maxKernel * 2;
     static constexpr int pathCount = 4;
     static constexpr int identitySlots = qualityCount;
-    static constexpr int workerSlots = 2;
+    static constexpr int workerSlots = 3; // one published, one the audio thread still holds, one to design in
     static constexpr int slotCount = identitySlots + workerSlots;
     static constexpr int crossfadeSamples = 512;
 
@@ -113,7 +113,8 @@ private:
                        const juce::dsp::Complex<float>* spectrum, float* overlap, int kernelLength,
                        juce::dsp::FFT& fft);
     int identityIndexForOrder (int order) const noexcept;
-    int selectKernel (int kernelLength) const noexcept;
+    int holdPublished() noexcept;
+    int selectKernel (int kernelLength) noexcept;
 
     juce::WaitableEvent rebuildEvent;
     juce::CriticalSection requestLock;
@@ -125,7 +126,10 @@ private:
     std::atomic<bool> prepared { false };
     std::atomic<int> expectedOrder { 12 };
     std::atomic<int> publishedSlot { 0 };
+    // The worker leaves these two slots alone: the one the audio thread reads (or read last), and the one it
+    // fades out of when it takes the next.
     std::atomic<int> audioReading { -1 };
+    std::atomic<int> audioLast { -1 };
     std::atomic<juce::uint64> completedDesigns { 0 };
     int workerWriteSlot = identitySlots;
 

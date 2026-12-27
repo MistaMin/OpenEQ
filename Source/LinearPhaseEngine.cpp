@@ -189,9 +189,24 @@ int LinearPhaseEngine::identityIndexForOrder (int order) const noexcept
     return qualityIndexForOrder (order);
 }
 
-int LinearPhaseEngine::selectKernel (int kernelLength) const noexcept
+/** Names the published slot as the one being read, so the worker leaves it alone. Starts again only when the
+    worker has published another one meanwhile, which takes it a whole design. */
+int LinearPhaseEngine::holdPublished() noexcept
 {
-    const int published = publishedSlot.load (std::memory_order_acquire);
+    int slot = publishedSlot.load();
+    for (;;)
+    {
+        audioReading.store (slot);
+        const int now = publishedSlot.load();
+        if (now == slot)
+            return slot;
+        slot = now;
+    }
+}
+
+int LinearPhaseEngine::selectKernel (int kernelLength) noexcept
+{
+    const int published = holdPublished();
     if (published >= 0 && published < slotCount
         && kernels[(size_t) published].valid
         && kernels[(size_t) published].kernelLength == kernelLength)
@@ -243,20 +258,29 @@ void LinearPhaseEngine::run()
             continue;
 
         const int published = publishedSlot.load();
+        // In this order: the audio thread sets audioLast before it names the next slot.
         const int reading = audioReading.load();
+        const int last = audioLast.load();
         int slot = -1;
         for (int candidate = identitySlots; candidate < slotCount; ++candidate)
-            if (candidate != published && candidate != reading)
+            if (candidate != published && candidate != reading && candidate != last)
                 slot = candidate;
 
         if (slot < 0)
         {
+            // Only while the audio thread changes slots: take the request, or a newer one, again.
+            {
+                const juce::ScopedLock relock (requestLock);
+                requestPending = true;
+            }
             dirty.store (true);
+            wait (1);
+            rebuildEvent.signal();
             continue;
         }
 
         designKernel (request, kernels[(size_t) slot]);
-        publishedSlot.store (slot, std::memory_order_release);
+        publishedSlot.store (slot);
         completedDesigns.fetch_add (1, std::memory_order_release);
         const juce::ScopedLock relock (requestLock);
         if (! requestPending)
@@ -715,10 +739,10 @@ void LinearPhaseEngine::process (juce::dsp::AudioBlock<float>& block)
             }
             lastSlot = slot;
             lastKernelLength = kernelLength;
+            audioLast.store (slot);
         }
 
         const auto& kernel = kernels[(size_t) slot];
-        audioReading.store (slot, std::memory_order_release);
         const int usedChannels = juce::jmin (2, channels);
 
         for (int channel = 0; channel < usedChannels; ++channel)
@@ -786,7 +810,6 @@ void LinearPhaseEngine::process (juce::dsp::AudioBlock<float>& block)
             }
         }
 
-        audioReading.store (-1, std::memory_order_release);
         offset += count;
     }
 }

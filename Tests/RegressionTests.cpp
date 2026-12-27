@@ -43,6 +43,7 @@ void runFilterResponseTests();
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -2211,6 +2212,77 @@ static void checkPlanCoverage()
     }
 
     std::cout << "PASS: remaining plan coverage\n";
+}
+
+/** Two designs in a row while the audio thread is between blocks: the next block still fades out of the filter
+    it used last. The second design used to overwrite that one; a block that came meanwhile dropped to silence. */
+static void checkLinearPhaseDesignBurst()
+{
+    auto engineOwner = std::make_unique<LinearPhaseEngine>();
+    auto& engine = *engineOwner;
+    engine.prepare ({ 48000.0, 512, 1 });
+
+    // Peaks far above the constant test signal, which passes unchanged; many and long, so that a design takes a while.
+    LinearPhaseEngine::CurveRequest request;
+    request.sampleRate = 48000.0;
+    request.fftOrder = 14;
+    request.count = ResponseModel::graphBandCount;
+    request.mono = true;
+    for (auto& band : request.bands)
+    {
+        band.type = FilterType::Bell;
+        band.frequency = 9000.0f;
+        band.gainDb = 1.0f;
+        band.q = 4.0f;
+        band.audible = true;
+    }
+
+    const auto submit = [&]
+    {
+        const auto before = engine.getCompletedDesigns();
+        const auto deadline = juce::Time::getMillisecondCounter() + 5000;
+        while (! engine.trySubmit (request))
+            require (juce::Time::getMillisecondCounter() < deadline, "The engine took no request");
+        return before;
+    };
+    const auto settle = [&] (juce::uint64 before)
+    {
+        const auto deadline = juce::Time::getMillisecondCounter() + 5000;
+        while (engine.getCompletedDesigns() == before)
+        {
+            require (juce::Time::getMillisecondCounter() < deadline, "A linear-phase design did not finish");
+            std::this_thread::sleep_for (std::chrono::microseconds (200));
+        }
+    };
+    constexpr float level = 0.5f;
+    constexpr int wholeHandoff = 2 * (1 << 14) / 512 + 2;
+    const auto lowestOf = [&] (int blocks)
+    {
+        float lowest = level;
+        juce::AudioBuffer<float> buffer (1, 512);
+        for (int block = 0; block < blocks; ++block)
+        {
+            juce::FloatVectorOperations::fill (buffer.getWritePointer (0), level, 512);
+            juce::dsp::AudioBlock<float> audio (buffer);
+            engine.process (audio);
+            lowest = std::min (lowest, buffer.findMinMax (0, 0, 512).getStart());
+        }
+        return lowest;
+    };
+
+    settle (submit());
+    for (int round = 0; round < 32; ++round)
+    {
+        lowestOf (wholeHandoff);
+        settle (submit());
+        const auto second = submit();
+        // The block comes before, during or after the second design.
+        std::this_thread::sleep_for (std::chrono::microseconds (100 + 250 * round));
+        const float lowest = lowestOf (wholeHandoff);
+        requireMsg (lowest > 0.99f * level, "round " + std::to_string (round) + ": the constant signal drops to " + std::to_string (lowest));
+        settle (second);
+    }
+    std::cout << "PASS: two linear-phase designs between two blocks leave no gap\n";
 }
 
 static void checkLinearPhaseCrossfade()
@@ -6307,6 +6379,7 @@ int main (int argc, char** argv)
     run ("plan", checkPlanCoverage);
     run ("detector", checkTransientDetector);
     run ("lp-crossfade", checkLinearPhaseCrossfade);
+    run ("lp-design-burst", checkLinearPhaseDesignBurst);
     run ("brickwall-types", checkBrickwallAndTypes);
     run ("filter-types", checkFilterTypes);
     run ("band-operations", checkBandOperations);
