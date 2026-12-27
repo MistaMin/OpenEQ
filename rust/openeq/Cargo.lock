@@ -91,12 +91,12 @@ dependencies = [
 [[package]]
 name = "goodlookindri"
 version = "0.2.1"
-source = "git+https://github.com/MistaMin/OpenPluginSDK?rev=247999b364e2dac75458713f44e7f50ac17d7008#247999b364e2dac75458713f44e7f50ac17d7008"
+source = "git+https://github.com/MistaMin/OpenPluginSDK?rev=25de1deb0037b96461c349d450dd8ddb7ddd43c2#25de1deb0037b96461c349d450dd8ddb7ddd43c2"
 
 [[package]]
 name = "goodlookindri-shell"
 version = "0.2.1"
-source = "git+https://github.com/MistaMin/OpenPluginSDK?rev=247999b364e2dac75458713f44e7f50ac17d7008#247999b364e2dac75458713f44e7f50ac17d7008"
+source = "git+https://github.com/MistaMin/OpenPluginSDK?rev=25de1deb0037b96461c349d450dd8ddb7ddd43c2#25de1deb0037b96461c349d450dd8ddb7ddd43c2"
 dependencies = [
  "fontdue",
  "goodlookindri",
@@ -198,8 +198,8 @@ dependencies = [
 
 [[package]]
 name = "openplugin"
-version = "1.0.0-beta"
-source = "git+https://github.com/MistaMin/OpenPluginSDK?rev=247999b364e2dac75458713f44e7f50ac17d7008#247999b364e2dac75458713f44e7f50ac17d7008"
+version = "1.0.0-beta.2"
+source = "git+https://github.com/MistaMin/OpenPluginSDK?rev=25de1deb0037b96461c349d450dd8ddb7ddd43c2#25de1deb0037b96461c349d450dd8ddb7ddd43c2"
 dependencies = [
  "openplugin-core",
  "openplugin-dri",
@@ -211,16 +211,16 @@ dependencies = [
 
 [[package]]
 name = "openplugin-core"
-version = "1.0.0-beta"
-source = "git+https://github.com/MistaMin/OpenPluginSDK?rev=247999b364e2dac75458713f44e7f50ac17d7008#247999b364e2dac75458713f44e7f50ac17d7008"
+version = "1.0.0-beta.2"
+source = "git+https://github.com/MistaMin/OpenPluginSDK?rev=25de1deb0037b96461c349d450dd8ddb7ddd43c2#25de1deb0037b96461c349d450dd8ddb7ddd43c2"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "openplugin-dri"
-version = "1.0.0-beta"
-source = "git+https://github.com/MistaMin/OpenPluginSDK?rev=247999b364e2dac75458713f44e7f50ac17d7008#247999b364e2dac75458713f44e7f50ac17d7008"
+version = "1.0.0-beta.2"
+source = "git+https://github.com/MistaMin/OpenPluginSDK?rev=25de1deb0037b96461c349d450dd8ddb7ddd43c2#25de1deb0037b96461c349d450dd8ddb7ddd43c2"
 dependencies = [
  "goodlookindri",
  "goodlookindri-shell",
@@ -232,8 +232,8 @@ dependencies = [
 
 [[package]]
 name = "openplugin-dsp"
-version = "1.0.0-beta"
-source = "git+https://github.com/MistaMin/OpenPluginSDK?rev=247999b364e2dac75458713f44e7f50ac17d7008#247999b364e2dac75458713f44e7f50ac17d7008"
+version = "1.0.0-beta.2"
+source = "git+https://github.com/MistaMin/OpenPluginSDK?rev=25de1deb0037b96461c349d450dd8ddb7ddd43c2#25de1deb0037b96461c349d450dd8ddb7ddd43c2"
 dependencies = [
  "openplugin-core",
  "rustfft",
@@ -242,16 +242,16 @@ dependencies = [
 
 [[package]]
 name = "openplugin-host"
-version = "1.0.0-beta"
-source = "git+https://github.com/MistaMin/OpenPluginSDK?rev=247999b364e2dac75458713f44e7f50ac17d7008#247999b364e2dac75458713f44e7f50ac17d7008"
+version = "1.0.0-beta.2"
+source = "git+https://github.com/MistaMin/OpenPluginSDK?rev=25de1deb0037b96461c349d450dd8ddb7ddd43c2#25de1deb0037b96461c349d450dd8ddb7ddd43c2"
 dependencies = [
  "openplugin-core",
 ]
 
 [[package]]
 name = "openplugin-targets"
-version = "1.0.0-beta"
-source = "git+https://github.com/MistaMin/OpenPluginSDK?rev=247999b364e2dac75458713f44e7f50ac17d7008#247999b364e2dac75458713f44e7f50ac17d7008"
+version = "1.0.0-beta.2"
+source = "git+https://github.com/MistaMin/OpenPluginSDK?rev=25de1deb0037b96461c349d450dd8ddb7ddd43c2#25de1deb0037b96461c349d450dd8ddb7ddd43c2"
 dependencies = [
  "openplugin-core",
  "openplugin-dri",
@@ -260,10 +260,11 @@ dependencies = [
 
 [[package]]
 name = "openplugin-testing"
-version = "1.0.0-beta"
-source = "git+https://github.com/MistaMin/OpenPluginSDK?rev=247999b364e2dac75458713f44e7f50ac17d7008#247999b364e2dac75458713f44e7f50ac17d7008"
+version = "1.0.0-beta.2"
+source = "git+https://github.com/MistaMin/OpenPluginSDK?rev=25de1deb0037b96461c349d450dd8ddb7ddd43c2#25de1deb0037b96461c349d450dd8ddb7ddd43c2"
 dependencies = [
  "openplugin-core",
+ "openplugin-host",
 ]
 
 [[package]]

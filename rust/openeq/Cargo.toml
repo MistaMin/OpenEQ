@@ -11,15 +11,15 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 # OpenPluginSDK at one pinned revision. scripts/build.sh reads it from here and builds the format
 # shells from a checkout of the same one.
 [dependencies]
-openplugin = { git = "https://github.com/MistaMin/OpenPluginSDK", rev = "247999b364e2dac75458713f44e7f50ac17d7008" }
-goodlookindri-shell = { git = "https://github.com/MistaMin/OpenPluginSDK", rev = "247999b364e2dac75458713f44e7f50ac17d7008" }
+openplugin = { git = "https://github.com/MistaMin/OpenPluginSDK", rev = "25de1deb0037b96461c349d450dd8ddb7ddd43c2" }
+goodlookindri-shell = { git = "https://github.com/MistaMin/OpenPluginSDK", rev = "25de1deb0037b96461c349d450dd8ddb7ddd43c2" }
 rustfft = "6.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
 [dev-dependencies]
 # The conformance kit and the bench harness; nothing of it ships in the plugin.
-openplugin = { git = "https://github.com/MistaMin/OpenPluginSDK", rev = "247999b364e2dac75458713f44e7f50ac17d7008", features = ["testing"] }
+openplugin = { git = "https://github.com/MistaMin/OpenPluginSDK", rev = "25de1deb0037b96461c349d450dd8ddb7ddd43c2", features = ["testing"] }
 
 # PF-6
 [profile.release]
