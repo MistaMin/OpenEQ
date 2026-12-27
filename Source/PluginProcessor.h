@@ -477,6 +477,7 @@ private:
     void resetSplitEngine();
     /** Audio thread: forgets all signal heard so far, so the next block sounds like the first after prepare. */
     void clearSignalState() noexcept;
+    void waitForLinearPhaseKernel (const std::array<BandParameterState, numBands>& params, bool anySolo);
     bool offlineWasPlaying = false;
     juce::int64 offlineLastTime = 0;
     int delayWrite = 0;
