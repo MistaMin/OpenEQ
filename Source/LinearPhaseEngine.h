@@ -78,6 +78,8 @@ public:
     void setImpulsePadding (int padding);
 
     int getLatencySamples() const noexcept;
+    /** Delay of the kernels of this order, for every target but AnalogZeroLatency. */
+    static int latencyForOrder (int fftOrder) noexcept { return (1 << fftOrder) / 2; }
     /** Target of the kernel now published, as a Target value. It changes when the worker finishes a design. */
     int getPublishedTarget() const noexcept { return publishedTarget.load(); }
     juce::uint64 getCompletedDesigns() const noexcept { return completedDesigns.load(); }

@@ -10,6 +10,7 @@
 - Windows and Linux: a control's hover highlight and tooltip clear when the pointer leaves the editor.
 - 1.0.3 (the JUCE source in `Source/`): Fix: in the linear-phase modes the sound could drop out for a moment when two new filters were ready before the next block of sound. The filter thread could overwrite the filter that was still playing.
 - 1.0.3 (the JUCE source in `Source/`): Fix: a render in a linear-phase mode started with the EQ off for a moment, in the VST3 always for a different time. It now starts with the session's filter; the wait for it is limited to two seconds. Playback does not wait.
+- 1.0.3 (the JUCE source in `Source/`): Fix: a render with a Render Quality other than the normal quality, or with Render Oversampling, had the wrong timing in the linear-phase modes: the CLAP lost the EQ for most of the file, the VST3 was wrong at the start. The host now learns the new latency before the render starts, and the old one again when it is over.
 
 ## 1.2.0
 
