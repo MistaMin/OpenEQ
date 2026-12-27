@@ -21,13 +21,14 @@ pub mod state;
 
 use crate::dsp::resonance::ResonanceEngine;
 use crate::engine::Engine;
-use crate::params::{PARAMS, PARAM_COUNT};
+use crate::params::{g, PARAMS, PARAM_COUNT};
 use crate::shared::Shared;
 use openplugin::core::foreign_state::ForeignStateKind;
 use openplugin::core::{AuIds, TrackInfo, Vst3Ids};
 use openplugin::prelude::*;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const VERSION_LABEL: &str = "1.2.0";
 
@@ -182,6 +183,11 @@ impl OpenEQ {
         self.spare.prepare(self.sample_rate, &self.values, !os);
     }
 
+    /// The kernel quality in use, None in the zero-latency mode, which has no kernel.
+    fn linear_phase_quality(&self) -> Option<i32> {
+        (self.values[g::PROCESSING_MODE] as i32 != 0).then(|| self.engine.effective_lp_quality(&self.values))
+    }
+
     /// 2x oversampling changes the internal rate: the spare engine, already prepared at the other
     /// rate, takes over. Realtime safe.
     fn switch_oversampling_if_needed(&mut self) {
@@ -246,11 +252,22 @@ impl Plugin for OpenEQ {
     }
 
     fn set_offline(&mut self, offline: bool) {
+        let quality = self.linear_phase_quality();
         self.engine.non_realtime = offline;
         self.spare.non_realtime = offline;
         self.shared.offline.store(offline, Ordering::Relaxed);
         self.shared.force_kernel.store(true, Ordering::Relaxed);
         self.switch_oversampling_if_needed();
+        // Render Quality changes the latency: take it over before the first block of the pass, not
+        // with the fade of a change made while playing, which would mute the start of the render.
+        if self.linear_phase_quality() != quality {
+            self.engine.relatch(&self.values);
+            // Offline there is time to wait for the new kernel: the pass does not start flat.
+            let asked = Instant::now();
+            while offline && !self.engine.kernel_designs_settled() && asked.elapsed() < Duration::from_secs(1) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 
     fn reset(&mut self) {

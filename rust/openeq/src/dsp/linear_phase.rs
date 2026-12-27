@@ -23,7 +23,8 @@ const MAX_KERNEL: usize = 1 << MAX_KERNEL_ORDER;
 const MAX_FFT: usize = MAX_KERNEL * 2;
 const PATH_COUNT: usize = 4;
 const IDENTITY_SLOTS: usize = QUALITY_COUNT;
-const WORKER_SLOTS: usize = 2;
+/// One published, one the audio thread still holds, one to design in.
+const WORKER_SLOTS: usize = 3;
 const SLOT_COUNT: usize = IDENTITY_SLOTS + WORKER_SLOTS;
 const CROSSFADE_SAMPLES: i32 = 512;
 const CHUNK: usize = 512;
@@ -129,7 +130,10 @@ struct Shared {
     exit: AtomicBool,
     expected_order: AtomicI32,
     published_slot: AtomicI32,
+    /// The slot the audio thread reads, or read last.
     audio_reading: AtomicI32,
+    /// The slot the audio thread fades out of when it takes the next one.
+    audio_last: AtomicI32,
     completed: AtomicU64,
     published_target: AtomicI32,
     /// Test hook (examples/golden.rs): while set, the worker leaves requests for later.
@@ -138,9 +142,11 @@ struct Shared {
 }
 
 // SAFETY: a kernel slot is written only by the worker (or by prepare while no audio runs and the
-// designer lock is held), and only when it is neither the published slot nor the one the audio
-// thread reads; the audio thread reads only published or identity slots. This is the JUCE build's
-// protocol.
+// designer lock is held), and only when it is neither the published slot nor one the audio thread
+// holds; the audio thread reads only slots it holds, and identity slots. It takes the published slot
+// by naming it in `audio_reading` and then finding it still published (`hold_published`); it leaves
+// the slot before only after `audio_last` has moved on. The JUCE build does not keep that last slot:
+// a second design in a row could overwrite it before the audio thread had faded out of it.
 unsafe impl Sync for Shared {}
 unsafe impl Send for Shared {}
 
@@ -194,6 +200,7 @@ impl LinearPhaseEngine {
             expected_order: AtomicI32::new(12),
             published_slot: AtomicI32::new(0),
             audio_reading: AtomicI32::new(-1),
+            audio_last: AtomicI32::new(-1),
             completed: AtomicU64::new(0),
             published_target: AtomicI32::new(0),
             hold: AtomicBool::new(false),
@@ -336,10 +343,24 @@ impl LinearPhaseEngine {
         true
     }
 
+    /// Names the published slot as the one being read, so the worker leaves it alone. Starts again
+    /// only when the worker has just published another one, which it does every 2 ms at most.
+    fn hold_published(&self) -> i32 {
+        let mut slot = self.shared.published_slot.load(Ordering::SeqCst);
+        loop {
+            self.shared.audio_reading.store(slot, Ordering::SeqCst);
+            let now = self.shared.published_slot.load(Ordering::SeqCst);
+            if now == slot {
+                return slot;
+            }
+            slot = now;
+        }
+    }
+
     fn select_kernel(&self, kernel_length: usize) -> usize {
-        let published = self.shared.published_slot.load(Ordering::Acquire);
+        let published = self.hold_published();
         if published >= 0 && (published as usize) < SLOT_COUNT {
-            // SAFETY: the published slot is not written by the worker.
+            // SAFETY: the worker does not write a held slot.
             let k = unsafe { &*self.shared.kernels[published as usize].get() };
             if k.valid && k.kernel_length == kernel_length {
                 return published as usize;
@@ -363,7 +384,7 @@ impl LinearPhaseEngine {
             let incoming = unsafe { &*self.shared.kernels[slot].get() };
             if slot as i32 != self.last_slot || kernel_length != self.last_kernel_length {
                 let same_length = self.last_slot >= 0 && kernel_length == self.last_kernel_length && {
-                    // SAFETY: the last slot the audio used.
+                    // SAFETY: the last slot the audio used, held in `audio_last`.
                     let prev = unsafe { &*self.shared.kernels[self.last_slot as usize].get() };
                     prev.valid && prev.kernel_length == kernel_length
                 } && incoming.valid
@@ -397,8 +418,8 @@ impl LinearPhaseEngine {
                 }
                 self.last_slot = slot as i32;
                 self.last_kernel_length = kernel_length;
+                self.shared.audio_last.store(slot as i32, Ordering::SeqCst);
             }
-            self.shared.audio_reading.store(slot as i32, Ordering::Release);
             let used = if right.is_some() { 2 } else { 1 };
             let [pad_l, pad_r] = &mut self.padded;
             let [len_l, len_r] = &mut self.padded_len;
@@ -440,7 +461,6 @@ impl LinearPhaseEngine {
                     r[offset + i] = newer * self.channel_accum[1][i] + older * self.channel_fade[1][i];
                 }
             }
-            self.shared.audio_reading.store(-1, Ordering::Release);
             offset += count;
         }
     }
@@ -526,11 +546,13 @@ fn run(shared: Arc<Shared>) {
         let request = shared.request.read();
         let mut guard = shared.designer.lock().unwrap_or_else(|e| e.into_inner());
         let Some(d) = guard.as_mut() else { continue };
-        let published = shared.published_slot.load(Ordering::Acquire);
-        let reading = shared.audio_reading.load(Ordering::Acquire);
+        let published = shared.published_slot.load(Ordering::SeqCst);
+        // In this order: the audio thread sets `audio_last` before it names the next slot.
+        let reading = shared.audio_reading.load(Ordering::SeqCst);
+        let last = shared.audio_last.load(Ordering::SeqCst);
         let mut slot = None;
         for c in IDENTITY_SLOTS..SLOT_COUNT {
-            if c as i32 != published && c as i32 != reading {
+            if ![published, reading, last].contains(&(c as i32)) {
                 slot = Some(c);
             }
         }
@@ -540,10 +562,10 @@ fn run(shared: Arc<Shared>) {
             d.window_parameter = request.window_parameter.clamp(0.0, 1.0);
             build_windows(d);
         }
-        // SAFETY: `slot` is neither published nor being read (see Shared).
+        // SAFETY: `slot` is neither published nor held by the audio thread (see Shared).
         let k = unsafe { &mut *shared.kernels[slot].get() };
         design_kernel(d, &request, k);
-        shared.published_slot.store(slot as i32, Ordering::Release);
+        shared.published_slot.store(slot as i32, Ordering::SeqCst);
         shared.completed.fetch_add(1, Ordering::Release);
         handled = seq;
         shared.handled.store(seq, Ordering::Release);
@@ -849,4 +871,52 @@ fn render_time(d: &mut Designer, kl: usize, path: usize, dest: &mut Kernel, caus
     d.pad_fft[q].forward(&mut d.time[..fl]);
     let off = path * MAX_FFT;
     dest.spectrum[off..off + fl].copy_from_slice(&d.time[..fl]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settle(engine: &LinearPhaseEngine) {
+        while !engine.designs_settled() {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    /// Two designs in a row while the audio thread is between blocks: the next block still fades out
+    /// of the filter it used last. The second design used to overwrite that one; a block that came
+    /// meanwhile dropped to silence. (Seen at the start of VST3 renders.)
+    #[test]
+    fn two_designs_between_two_blocks_leave_no_gap() {
+        let mut engine = LinearPhaseEngine::new();
+        engine.prepare(48000.0);
+        // Peaks far above the constant test signal, which passes unchanged; many and long, so that a design takes a while.
+        let mut request = CurveRequest { sample_rate: 48000.0, fft_order: 14, count: GRAPH_BAND_COUNT, mono: true, ..Default::default() };
+        for band in &mut request.bands {
+            *band = CurveBand { ty: FilterType::Bell, frequency: 9000.0, gain_db: 1.0, q: 4.0, audible: true, ..Default::default() };
+        }
+        let level = 0.5f32;
+        let run = |engine: &mut LinearPhaseEngine, blocks: usize| {
+            let mut lowest = f32::MAX;
+            for _ in 0..blocks {
+                let mut block = [level; 512];
+                engine.process(&mut block, None);
+                lowest = block.iter().fold(lowest, |m, v| m.min(*v));
+            }
+            lowest
+        };
+        assert!(engine.try_submit(&request));
+        settle(&engine);
+        for round in 0..32 {
+            run(&mut engine, 2 * MAX_KERNEL / 512 + 2);
+            engine.try_submit(&request);
+            settle(&engine);
+            engine.try_submit(&request);
+            // The worker looks for work every 2 ms: the block comes before, during or after the design.
+            std::thread::sleep(Duration::from_micros(1500 + 250 * round));
+            let lowest = run(&mut engine, 2 * MAX_KERNEL / 512 + 2);
+            assert!(lowest > 0.99 * level, "round {round}: the constant signal drops to {lowest}");
+            settle(&engine);
+        }
+    }
 }

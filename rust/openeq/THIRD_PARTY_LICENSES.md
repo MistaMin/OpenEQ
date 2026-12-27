@@ -34,12 +34,12 @@ and are not listed.
 | num-integer | 0.1.47 | MIT OR Apache-2.0 |
 | num-traits | 0.2.19 | MIT OR Apache-2.0 |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 |
-| openplugin | 1.0.0-beta | MIT OR Apache-2.0 |
-| openplugin-core | 1.0.0-beta | MIT OR Apache-2.0 |
-| openplugin-dri | 1.0.0-beta | MIT OR Apache-2.0 |
-| openplugin-dsp | 1.0.0-beta | MIT OR Apache-2.0 |
-| openplugin-host | 1.0.0-beta | MIT OR Apache-2.0 |
-| openplugin-targets | 1.0.0-beta | MIT OR Apache-2.0 |
+| openplugin | 1.0.0-beta.2 | MIT OR Apache-2.0 |
+| openplugin-core | 1.0.0-beta.2 | MIT OR Apache-2.0 |
+| openplugin-dri | 1.0.0-beta.2 | MIT OR Apache-2.0 |
+| openplugin-dsp | 1.0.0-beta.2 | MIT OR Apache-2.0 |
+| openplugin-host | 1.0.0-beta.2 | MIT OR Apache-2.0 |
+| openplugin-targets | 1.0.0-beta.2 | MIT OR Apache-2.0 |
 | primal-check | 0.3.4 | MIT OR Apache-2.0 |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
 | quote | 1.0.47 | MIT OR Apache-2.0 |
@@ -70,7 +70,7 @@ and are not listed.
 
 | Component | Used for | License |
 |---|---|---|
-| OpenPluginSDK (Git revision `247999b364e2dac75458713f44e7f50ac17d7008`, pinned in `Cargo.toml`) | plugin framework, editor and format shells; provides the `openplugin-*` crates above | MIT OR Apache-2.0 |
+| OpenPluginSDK (Git revision `25de1deb0037b96461c349d450dd8ddb7ddd43c2`, pinned in `Cargo.toml`) | plugin framework, editor and format shells; provides the `openplugin-*` crates above | MIT OR Apache-2.0 |
 | GoodLookin DRI (`goodlookindri` and `goodlookindri-shell` crates from that OpenPluginSDK checkout) | widgets, window shell and bundled typeface | MIT |
 | Source Sans Pro Semibold (copyright 2010, 2012 Adobe Systems Incorporated, with Reserved Font Name 'Source') | the toolkit's built-in typeface, inside the binaries | SIL Open Font License 1.1 (`SourceSansPro-OFL.txt`) |
 | CLAP | CLAP format | MIT, Copyright Alexandre Bique |
