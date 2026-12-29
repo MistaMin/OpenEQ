@@ -378,6 +378,8 @@ pub struct Engine {
     split_flags: [bool; NUM_BANDS],
     any_split_bands: bool,
     any_band_harmonics: bool,
+    /// Seconds the filters of the bands' harmonics ring.
+    band_harmonics_ring: f64,
     split_engaged: bool,
     split_delay_samples: usize,
     latched: LatencyConfig,
@@ -485,6 +487,7 @@ impl Engine {
             split_flags: [false; NUM_BANDS],
             any_split_bands: false,
             any_band_harmonics: false,
+            band_harmonics_ring: 0.0,
             split_engaged: false,
             split_delay_samples: 0,
             latched: LatencyConfig::default(),
@@ -773,7 +776,10 @@ impl Engine {
         }
         self.any_split_bands = any;
         // Not the audible ones: a solo must not change the latency.
-        self.any_band_harmonics = params.iter().any(|b| b.active && harmonics::any(&b.harmonics));
+        let sounding = || params.iter().filter(|b| b.active && harmonics::any(&b.harmonics));
+        self.any_band_harmonics = sounding().next().is_some();
+        let ring = |b: &BandState| harmonic_range(b.ty).tail(b.frequency, rm::effective_q(b.ty, b.q));
+        self.band_harmonics_ring = sounding().map(ring).fold(0.0, f64::max);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -880,8 +886,14 @@ impl Engine {
 
     /// Samples the output may still ring after its input and the latency.
     pub fn tail_samples(&self) -> usize {
-        let on = self.latched.band_harmonics || self.latched.output_harmonics;
-        let tail = if on { self.band_harmonics.tail_samples() } else { 0 };
+        let mut seconds = 0.0;
+        if self.latched.band_harmonics {
+            seconds += self.band_harmonics_ring + Harmonics::dc_tail();
+        }
+        if self.latched.output_harmonics {
+            seconds += Harmonics::dc_tail();
+        }
+        let tail = (seconds * self.current_sample_rate).ceil() as usize;
         if self.oversampling { tail.div_ceil(2) } else { tail }
     }
 
@@ -2193,6 +2205,21 @@ mod tests {
                 }
                 assert_eq!((ip.map(f32::to_bits), is.map(f64::to_bits)), (wp.map(f32::to_bits), ws.map(f64::to_bits)), "trial {trial}, ftz {ftz}");
             }
+        }
+    }
+
+    #[test]
+    fn prepare_publishes_the_latency_of_the_engine_in_use() {
+        use openplugin::prelude::*;
+        for os in [0.0, 1.0] {
+            let mut plugin = crate::OpenEQ::default();
+            plugin.set_param_index(crate::params::hp(0, 0), 50.0);
+            plugin.set_param_index(crate::params::bp(0, crate::params::band::ACTIVE), 1.0);
+            plugin.set_param_index(crate::params::hp_out(0), 50.0);
+            plugin.set_param_index(g::OVERSAMPLE2X, os);
+            plugin.prepare(48000.0, 512, 2);
+            assert!(plugin.latency() > 0);
+            assert_eq!(plugin.engine.shared.reported_latency.load(Ordering::Relaxed) as usize, plugin.latency());
         }
     }
 

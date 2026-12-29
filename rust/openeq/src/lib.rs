@@ -181,6 +181,7 @@ impl OpenEQ {
         self.prepared_oversampling = os;
         self.engine.prepare(self.sample_rate, &self.values, os);
         self.spare.prepare(self.sample_rate, &self.values, !os);
+        self.shared.reported_latency.store(self.engine.latency() as i32, Ordering::Relaxed);
     }
 
     /// The kernel quality in use, None in the zero-latency mode, which has no kernel.

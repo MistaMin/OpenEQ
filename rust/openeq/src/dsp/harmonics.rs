@@ -128,6 +128,20 @@ pub enum Range {
     Around,
 }
 
+impl Range {
+    /// Seconds until the ringing of the range's filter is below -120 dB.
+    pub fn tail(self, frequency: f32, q: f32) -> f64 {
+        let damping = match self {
+            Range::Whole => return 0.0,
+            Range::Below | Range::Above => std::f64::consts::FRAC_1_SQRT_2,
+            Range::Around => 0.5 / q as f64,
+        };
+        // Overdamped, the slower of the two poles counts.
+        let slowest = damping - (damping * damping - 1.0).max(0.0).sqrt();
+        1.0e6f64.ln() / (2.0 * std::f64::consts::PI * frequency as f64 * slowest)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Settings {
     /// 0..1, 2nd to 5th.
@@ -152,7 +166,8 @@ struct Lane {
     gain: [f32; 2],
     filter: [Svf; 2],
     tuned: Option<(u32, u32)>,
-    /// How far Q has fallen since the filters started (see `signal`).
+    /// Q when the filters started, and how far it has fallen since (see `signal`).
+    q_start: f32,
     q_fall: f32,
     shaper: [Shaper; 2],
     /// The filters and shapers missed samples since they last ran.
@@ -211,9 +226,9 @@ impl Harmonics {
         self.snap = true;
     }
 
-    /// Samples until the DC blocker's decay is below -120 dB.
-    pub fn tail_samples(&self) -> usize {
-        (1.0e6f64.ln() * self.sample_rate / (2.0 * std::f64::consts::PI * DC_HZ)).ceil() as usize
+    /// Seconds until the DC blocker's decay is below -120 dB.
+    pub fn dc_tail() -> f64 {
+        1.0e6f64.ln() / (2.0 * std::f64::consts::PI * DC_HZ)
     }
 
     /// Delays the channels by `LATENCY` and adds each lane's harmonics.
@@ -322,8 +337,11 @@ impl Lane {
         }
         let key = (s.frequency.to_bits(), s.q.to_bits());
         if same && self.tuned != Some(key) {
-            if let (Some((_, q)), Range::Around) = (self.tuned.replace(key), self.range) {
-                self.q_fall *= f32::from_bits(q) / s.q;
+            if self.tuned.replace(key).is_none() {
+                self.q_start = s.q;
+            }
+            if self.range == Range::Around {
+                self.q_fall = self.q_start / s.q;
             }
             let butterworth = std::f32::consts::FRAC_1_SQRT_2;
             let tune = match self.range {

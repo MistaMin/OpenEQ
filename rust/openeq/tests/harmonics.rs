@@ -496,6 +496,24 @@ fn h11_the_reported_latency_is_the_measured_one_on_and_off() {
     }
 }
 
+/// The host may stop calling after the tail: nothing audible may be left by then.
+#[test]
+fn h11_the_tail_covers_the_ringing_of_a_narrow_band_and_both_stages() {
+    let mut sets = band(0, 0, 20.0, 0.0, 40.0);
+    sets.extend([(hp(0, 0), 100.0), (hp_out(0), 100.0)]);
+    let mut p = plugin(&sets);
+    let Tail::Finite(tail) = p.tail() else { panic!("{:?}", p.tail()) };
+    let tail = tail as usize;
+    assert!(tail < 12 * 48000, "{tail}");
+    let burst = 48000;
+    let end = burst + p.latency() + tail;
+    let mut x = sine(20.0, 0.8, burst);
+    x.resize(end + 4800, 0.0);
+    let out = render(&mut p, &[x.clone(), x]);
+    let left = out[0][end..].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(left < 1.0e-5, "{left} left after {tail} samples");
+}
+
 /// A click is a jump in the curvature of the waveform beyond what the tone has before and after.
 #[test]
 fn h12_automation_and_switching_do_not_click() {
