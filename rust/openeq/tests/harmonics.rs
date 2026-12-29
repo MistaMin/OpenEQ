@@ -487,6 +487,49 @@ fn h12_automation_and_switching_do_not_click() {
     assert!(clicks.is_empty(), "{clicks:?}");
 }
 
+/// The added part alone, so the tone does not hide a click in it: one step, and a step every block
+/// as a host automates. The levels show that the range did move.
+#[test]
+fn h12_moving_the_frequency_or_q_of_a_sounding_band_moves_its_range_without_a_click() {
+    const BLOCK: usize = 480;
+    let input = sine(1000.0, 0.5, 24000);
+    let all: Sets = (0..4).map(|k| (hp(0, k), 100.0)).collect();
+    let bend = |x: &[f64]| x.windows(3).map(|w| (w[0] - 2.0 * w[1] + w[2]).abs()).fold(0.0, f64::max);
+    println!("change                      2nd before    after, dB  ratio there   back");
+    let mut clicks = Vec::new();
+    // The added part is loudest at one end of each move.
+    for (name, freq, q, index, from, to) in [("frequency", 1000.0, 4.0, bp(0, bk::FREQ), 1000.0f32, 3000.0f32), ("Q", 1500.0, 0.5, bp(0, bk::Q), 0.5, 8.0)] {
+        for steps in [1usize, 25] {
+            let mut p = plugin(&[band(0, 0, freq, 0.0, q), all.clone()].concat());
+            let late = p.latency();
+            let mut last = vec![0.0f32; late];
+            let mut run = |from: f32, to: f32| -> Vec<f64> {
+                let mut out = Vec::new();
+                for (k, x) in input.chunks(BLOCK).enumerate() {
+                    let t = ((k + 1) as f32 / steps as f32).min(1.0);
+                    set(&mut p, &[(index, from * (to / from).powf(t))]);
+                    out.extend(render(&mut p, &[x.to_vec(), x.to_vec()]).swap_remove(0));
+                }
+                let delayed = [&last[..], &input[..input.len() - late]].concat();
+                last = input[input.len() - late..].to_vec();
+                out.iter().zip(delayed).map(|(y, x)| *y as f64 - x as f64).collect()
+            };
+            let (steady, there, back) = (run(from, from), run(from, to), run(to, from));
+            let calm = bend(&steady[12000..]).max(bend(&there[18000..]));
+            let ratio = |a: &[f64], b: &[f64]| bend(&[&a[23990..], b].concat()) / calm;
+            let (on, off) = (ratio(&steady, &there), ratio(&there, &back));
+            let second = |x: &[f64]| level(&x.iter().map(|&v| v as f32).collect::<Vec<_>>(), 2000.0);
+            let (before, after) = (db(second(&steady)), db(second(&there)));
+            println!("{:<28}{before:>10.1}{after:>13.1}{on:>13.2}{off:>7.2}", format!("{name}, {steps} steps"));
+            assert!(before - after > 12.0, "{name}: the range did not move");
+            if on >= 1.25 || off >= 1.25 {
+                clicks.push(format!("{name}, {steps} steps"));
+            }
+        }
+    }
+    assert!(clicks.is_empty(), "{clicks:?}");
+}
+
 fn busy() -> Sets {
     let mut sets = [band(0, 0, 900.0, 4.0, 2.0), band(1, 3, 60.0, 0.0, 0.7), band(2, 2, 7000.0, 3.0, 0.7)].concat();
     sets.extend([(hp(0, 0), 80.0), (hp(1, 1), 50.0), (hp(2, 3), 100.0), (bp(2, bk::STEREO), 5.0), (hp_out(0), 30.0), (hp_out(2), 70.0)]);
