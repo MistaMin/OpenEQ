@@ -134,3 +134,29 @@ fn a_reset_forgets_the_dynamics_envelopes() {
     let second = render(&mut plugin);
     assert!(first == second, "a reset kept the envelopes of the render before it");
 }
+
+/// The LV2 shell's activation of a restored session: a load before `prepare`, `prepare`, the load
+/// again, then `reset`. Its first blocks must be those of a fresh instance with the same controls.
+#[test]
+fn a_restored_session_starts_as_a_fresh_one() {
+    let set = |p: &mut OpenEQ| {
+        p.set_param("processingMode", 0.0);
+        p.set_param("b0_splitOn", 1.0);
+        p.set_param("b0_gain", 6.0);
+    };
+    let mut source = OpenEQ::default();
+    set(&mut source);
+    source.prepare(48000.0, 512, 2);
+    let state = source.save_state().expect("a state");
+    let mut restored = OpenEQ::default();
+    assert!(restored.load_state(&state));
+    restored.prepare(48000.0, 512, 2);
+    assert!(restored.load_state(&state));
+    restored.reset();
+    let mut fresh = OpenEQ::default();
+    set(&mut fresh);
+    fresh.prepare(48000.0, 512, 2);
+    fresh.reset();
+    let bits = |x: Vec<f32>| x.into_iter().map(f32::to_bits).collect::<Vec<u32>>();
+    assert_eq!(bits(click(&mut restored)), bits(click(&mut fresh)), "the restored first blocks differ from a fresh instance");
+}
