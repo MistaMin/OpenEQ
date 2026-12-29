@@ -13,7 +13,7 @@
 
 use openeq::controller::is_band_used;
 use openeq::editor::{theme, DynView, OpenEqEditor, Tab};
-use openeq::params::{band as bk, bp, g, NUM_BANDS};
+use openeq::params::{band as bk, bp, g, hp, hp_out, NUM_BANDS};
 use openeq::shared::Shared;
 use openeq::OpenEQ;
 use openplugin::core::editor::{Key, Modifiers};
@@ -33,7 +33,7 @@ const B_TAB0: i32 = 100;
 const B_DYN_VIEW0: i32 = 110;
 const B_BAND_PILL0: i32 = 500;
 
-const TABS: [Tab; 5] = [Tab::Eq, Tab::Dyn, Tab::Split, Tab::Spec, Tab::List];
+const TABS: [Tab; 6] = [Tab::Eq, Tab::Dyn, Tab::Split, Tab::Spec, Tab::List, Tab::Harm];
 const CHILD: &str = "OPENEQ_EDITOR_UI_CHILD";
 /// Paint scale of a frame needed only for its hit regions, which are in points at any scale: the
 /// smallest the canvas paints at.
@@ -41,7 +41,7 @@ const QUICK: f32 = 0.25;
 /// The window sizes the host may give the editor: the minimum, the usual one and the largest.
 const SIZES: [(u32, u32); 3] = [(1100, 640), (1500, 860), (1900, 1200)];
 /// The pages of the frame-time gate, by the ids that `PAGES=` takes.
-const PAGES: [&str; 12] = ["eq", "dyn-main", "dyn-detector", "split", "reso", "list", "engine", "io", "settings", "water", "spectro", "spec3d"];
+const PAGES: [&str; 13] = ["eq", "dyn-main", "dyn-detector", "split", "reso", "list", "harm", "engine", "io", "settings", "water", "spectro", "spec3d"];
 /// Ticks of 30 Hz audio before a page is timed. The analyzer runs at least every second tick, so
 /// this fills the 240-row spectrogram.
 const WARMUP: usize = 480;
@@ -213,6 +213,7 @@ fn goto(ed: &mut OpenEqEditor, page: &str) {
         "split" => key(ed, Key::Char('3')),
         "reso" => key(ed, Key::Char('4')),
         "list" => key(ed, Key::Char('5')),
+        "harm" => key(ed, Key::Char('6')),
         "engine" => key(ed, Key::Char('e')),
         "io" => key(ed, Key::Char('i')),
         "settings" => click_tip(ed, "Global settings"),
@@ -315,9 +316,9 @@ fn inspector_tabs_constant_height_and_band_navigation() {
     let after = used_bands(&sh);
     assert!(!after.contains(&0) && after.contains(&added), "- left bands {after:?}");
 
-    // Keys: 1 to 5 pick the tabs; Space, E, I and K toggle the inspector, the engine and I/O
+    // Keys: 1 to 6 pick the tabs; Space, E, I and K toggle the inspector, the engine and I/O
     // popovers and the keyboard; Escape closes the settings sheet.
-    for (c, t) in ['1', '2', '3', '4', '5'].into_iter().zip(TABS) {
+    for (c, t) in ['1', '2', '3', '4', '5', '6'].into_iter().zip(TABS) {
         key(&mut ed, Key::Char(c));
         assert_eq!(ed.current_tab(), t, "key {c}");
     }
@@ -549,15 +550,15 @@ fn render_ui_snapshots() {
         std::fs::create_dir_all(d).expect("capture folder");
     }
 
-    // Five bands: a low shelf, a dynamic bell, a split bell, a cut and a high shelf, and the
-    // resonance suppressor at 45 %.
+    // Five bands: a low shelf, a dynamic bell, a split bell, a cut and a high shelf, the resonance
+    // suppressor at 45 %, and harmonics on the first and third bands and on the main output.
     let mut plugin = OpenEQ::default();
     for (b, (ty, hz, db)) in [(1.0, 80.0, 2.0), (0.0, 250.0, -2.5), (0.0, 1000.0, 3.5), (0.0, 3500.0, -1.5), (2.0, 10000.0, 2.0)].into_iter().enumerate() {
         for (k, v) in [(bk::TYPE, ty), (bk::FREQ, hz), (bk::GAIN, db), (bk::ACTIVE, 1.0), (bk::SHOWN, 1.0)] {
             plugin.set_param_index(bp(b, k), v);
         }
     }
-    for (i, v) in [(bp(1, bk::DYN_ON), 1.0), (bp(1, bk::DYN_ABOVE_ON), 1.0), (bp(2, bk::SPLIT_ON), 1.0), (bp(2, bk::SPLIT_TRANS), 4.0), (bp(2, bk::SPLIT_TAIL), -2.0), (g::SPECTRAL_AMOUNT, 0.45)] {
+    for (i, v) in [(bp(1, bk::DYN_ON), 1.0), (bp(1, bk::DYN_ABOVE_ON), 1.0), (bp(2, bk::SPLIT_ON), 1.0), (bp(2, bk::SPLIT_TRANS), 4.0), (bp(2, bk::SPLIT_TAIL), -2.0), (g::SPECTRAL_AMOUNT, 0.45), (hp(0, 1), 20.0), (hp(2, 0), 35.0), (hp(2, 2), 15.0), (g::DRIVE, 0.2), (hp_out(0), 25.0), (hp_out(1), 10.0)] {
         plugin.set_param_index(i, v);
     }
     plugin.prepare(48000.0, 512, 2);
@@ -596,6 +597,8 @@ fn render_ui_snapshots() {
     shot(&mut ed, "04-graphite-split.png");
     click(&mut ed, B_TAB0 + 3);
     shot(&mut ed, "05-graphite-reso.png");
+    click(&mut ed, B_TAB0 + 5);
+    shot(&mut ed, "18-graphite-harm.png");
 
     click(&mut ed, B_TAB0);
     theme::apply(1);
@@ -644,6 +647,24 @@ fn render_ui_snapshots() {
     wheel_view(&mut ed, 1);
     ed.resize(1900, 1200);
     shot(&mut ed, "17-graphite-max-1900x1200.png");
+
+    // The harmonics page, the output's harmonics and the list's marks, in every theme at the smallest and largest size.
+    click(&mut ed, B_TAB0 + 5);
+    for (w, h) in [SIZES[0], SIZES[2]] {
+        ed.resize(w, h);
+        for (i, name) in ["graphite", "light", "high-contrast"].into_iter().enumerate() {
+            theme::apply(i as i32);
+            shot(&mut ed, &format!("18-{name}-harm-{w}x{h}.png"));
+            key(&mut ed, Key::Char('i'));
+            shot(&mut ed, &format!("19-{name}-io-popover-{w}x{h}.png"));
+            key(&mut ed, Key::Char('i'));
+            key(&mut ed, Key::Char('5'));
+            shot(&mut ed, &format!("20-{name}-list-{w}x{h}.png"));
+            key(&mut ed, Key::Space);
+            shot(&mut ed, &format!("21-{name}-closed-{w}x{h}.png"));
+            key(&mut ed, Key::Char('6'));
+        }
+    }
     theme::apply(0);
 }
 

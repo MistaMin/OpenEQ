@@ -1,8 +1,8 @@
 # OpenEQ User Manual
 
-OpenEQ 1.2.0, by OpenGrid. A parametric and dynamic equalizer with 32 bands, per-band stereo placement, above/below dynamics, a transient/tonal split, a resonance suppressor, and zero-latency, linear-phase, analogue and mixed-phase processing modes.
+OpenEQ 1.2.0, by OpenGrid. A parametric and dynamic equalizer with 32 bands, per-band stereo placement, above/below dynamics, a transient/tonal split, a resonance suppressor, harmonics for each band and for the main output, and zero-latency, linear-phase, analogue and mixed-phase processing modes.
 
-This manual describes the 1.2.0 build: the Rust build in `rust/openeq`, with the redesigned studio editor. Every name, range and default below is taken from that build's source (the parameters in `rust/openeq/src/params.rs`, the editor in `rust/openeq/src/editor/` and the settings in `rust/openeq/src/settings.rs`); the legacy C++ JUCE source in `Source/` stays at 1.0.3 Beta. Final 1.2.0 validator, host and hash results: the Rust crate and DSP tests, the macOS universal binaries and their validators, and the REAPER 7.80 CLAP host checks passed (the signed AAX validator passed 5 of 6 tests); the Windows and Linux CI builds were verified but not yet run in a DAW host. SHA-256 checksums, exact archive sizes and `opengrid-manifest.json` are on the v1.2.0 GitHub release page at `https://github.com/MistaMin/OpenEQ/releases/tag/v1.2.0`; the host limits found by QA are in Known issues. Save your sessions often and read Known issues before you rely on it.
+This manual describes the 1.2.0 build: the Rust build in `rust/openeq`, with the redesigned studio editor. Every name, range and default below is taken from that build's source (the parameters in `rust/openeq/src/params.rs`, the editor in `rust/openeq/src/editor/` and the settings in `rust/openeq/src/settings.rs`); the legacy C++ JUCE source in `Source/` stays at 1.0.3 Beta. The harmonics (the HARM page and the four harmonic knobs of the COLOUR card) are newer than the 1.2.0 packages. Final 1.2.0 validator, host and hash results: the Rust crate and DSP tests, the macOS universal binaries and their validators, and the REAPER 7.80 CLAP host checks passed (the signed AAX validator passed 5 of 6 tests); the Windows and Linux CI builds were verified but not yet run in a DAW host. SHA-256 checksums, exact archive sizes and `opengrid-manifest.json` are on the v1.2.0 GitHub release page at `https://github.com/MistaMin/OpenEQ/releases/tag/v1.2.0`; the host limits found by QA are in Known issues. Save your sessions often and read Known issues before you rely on it.
 
 ![OpenEQ main window](images/editor.png)
 
@@ -17,12 +17,12 @@ This manual describes the 1.2.0 build: the Rust build in `rust/openeq`, with the
 - The graph: bands, mouse and keys
 - Analyzer views and display controls
 - The input and output meter rails
-- The floating inspector dock: EQ, DYN, SPLIT, RESO and LIST
+- The floating inspector dock: EQ, DYN, SPLIT, RESO, LIST and HARM
 - Instances: the INST menu, switching, renaming and mirroring
 - Presets and JSON import
 - Settings
 - Hotkeys
-- Parameter reference: 41 per-band parameters, 42 global parameters
+- Parameter reference: 45 per-band parameters, 46 global parameters
 - Host notes
 - Known issues
 - Licence and trademarks
@@ -54,7 +54,7 @@ OpenEQ has a stereo main input and output and an optional stereo (or mono) sidec
 - **One-row top bar:** the OpenEQ title and the `1.2.0` version label, a track-colour swatch and the instance badge (INST); then Undo / Redo, A / B, Preset, MODE and the Engine key; then Settings, Full (Win when full), BYPASS, Ø (polarity invert) and MON.
 - **Slim IN rail (left):** the input meter and a TRIM value pill. **Slim OUT rail (right):** the output meter, an OUT value pill and the I/O key.
 - **Centre:** the graph with the analyzer behind it. A HUD strip at its top right holds the analyzer view button, the graph range button, FFT, Grab and Keys. A notice line at the top left of the graph explains anything temporary or restricted (see below). A piano keyboard runs along the bottom of the graph when Keys is on.
-- **Floating inspector dock:** a movable panel over the graph. It has a band strip, a header and one body page: EQ, DYN, SPLIT, RESO or LIST.
+- **Floating inspector dock:** a movable panel over the graph. It has a band strip, a header and one body page: EQ, DYN, SPLIT, RESO, LIST or HARM.
 - **Popovers and sheet:** the DSP ENGINE popover (Engine key, or E), the MASTER I/O popover (I/O key, or I), and the modal Settings sheet (Settings key).
 
 The default window is 1500 x 860 pixels at 100% GUI scale. It can be resized from 1100 x 640 to 1900 x 1200 (both multiplied by the GUI scale). Full fills the display and the key then reads Win to return to the previous size; some hosts do not allow plug-in windows to resize. The open inspector dock is one constant height (236 points), so switching pages never moves the graph.
@@ -111,7 +111,9 @@ The I/O key on the OUT rail (or I) opens the MASTER I/O popover. The key is lit 
 |---|---|
 | LEVEL | AUTO GAIN (on/off), TRIM (-24 to +24 dB), OUTPUT (-24 to +24 dB), SCALE (-200% to +200%) |
 | STEREO | WIDTH (0% to 200%), PAN (L100 to R100), SIDE (-100 to +12 dB; the bottom reads -inf and is silence) |
-| COLOUR | DRIVE (0 to 100%, a soft odd-tanh colour run at 2x; 0 is off and adds no latency) |
+| COLOUR | DRIVE (0 to 100%, a soft odd-tanh colour run at 2x; 0 is off and adds no latency), then 2ND, 3RD, 4TH and 5TH (0 to 100%, harmonics of the main output; all at 0 is off and adds no latency) |
+
+**Harmonics of the main output:** 2ND, 3RD, 4TH and 5TH each set the amount of one harmonic added to the whole signal. They come right after DRIVE and before the resonance suppressor, and they work with DRIVE at 0 too. To add harmonics to one frequency range only, use the band's HARM page.
 
 The TRIM pill on the IN rail and the OUT pill on the OUT rail are shortcuts to the two main gains. Every knob: drag up or down to change it, use the mouse wheel, double-click to reset (or to type a value, as set in Settings), or click with the reset modifier (Command by default) to reset. The fine-tune modifier (Shift by default) gives a tenth of the speed. The moving IN and OUT meter readouts show the highest peak since they were last cleared as a whole number of dB; click the readout or the rail header to clear it (the OUT readout turns red and reads CLIP after an overload).
 
@@ -143,6 +145,7 @@ Other sources of latency, added together and reported to the host:
 | Resonance suppressor on (DEPTH above 0%) | 2047 samples at rates up to 50 kHz (about 43 ms at 48 kHz); 4095 up to 100 kHz; 8191 above |
 | Lookahead (GLB on, or any dynamic band with AHEAD above 0) | a fixed 20 ms, whatever the time set |
 | DRIVE above 0 | the delay of its internal 2x oversampler (small) |
+| Harmonics: any amount above 0, on a band or on the main output | the delay of their internal oversampler |
 | 2x OVERSAMPLE | the oversampler's delay; the other delays then count at the doubled rate |
 
 When the latency changes, OpenEQ fades the output down, switches, stays silent for the new delay and fades back in, so a mode change while playing gives a short gap. Hosts that compensate plug-in delay re-align automatically; some only do so when playback restarts.
@@ -158,7 +161,7 @@ The DSP ENGINE popover also holds the settings of the FIR kernels and offline re
 
 ## The graph: bands, mouse and keys
 
-The graph shows the summed EQ curve over the analyzer, from 20 Hz to 20 kHz. Each used band has a node in its stereo-placement colour. A dynamic band shows a second ring at its current dynamic gain and a readout of E (detected level), T (threshold), R (range) and G (gain change) in whole-number dB. A split band shows two extra nodes: green for the transient stream, blue for the tonal stream. While a split band is audible, TRANSIENT and TONAL keys at the top right of the graph solo either stream. When an all-pass band is in use a PHASE trace shows its phase response.
+The graph shows the summed EQ curve over the analyzer, from 20 Hz to 20 kHz. Each used band has a node in its stereo-placement colour. A dynamic band shows a second ring at its current dynamic gain and a readout of E (detected level), T (threshold), R (range) and G (gain change) in whole-number dB. A split band shows two extra nodes: green for the transient stream, blue for the tonal stream. A band with harmonics has a small amber dot at the upper left of its node. While a split band is audible, TRANSIENT and TONAL keys at the top right of the graph solo either stream. When an all-pass band is in use a PHASE trace shows its phase response.
 
 32 band slots exist. A band is "used" while it is on or shown in the graph. A new instance starts with bands 1, 2 and 3 on at 0 dB.
 
@@ -232,18 +235,20 @@ The IN rail ends in a TRIM pill and the OUT rail in an OUT pill, both opening a 
 | STEREO | PAN: output balance | L100 to R100 | C |
 | STEREO | SIDE: level of the side signal; the bottom of the range (shown "-inf") is silence | -100 to +12 dB | 0 dB |
 | COLOUR | DRIVE: soft saturation (odd tanh, run at 2x). 0 is off and adds no latency | 0 to 100% | 0% |
+| COLOUR | 2ND, 3RD, 4TH, 5TH: harmonics of the main output, after DRIVE. All at 0 is off and adds no latency | 0 to 100% each | 0% |
 
-## The floating inspector dock: EQ, DYN, SPLIT, RESO and LIST
+## The floating inspector dock: EQ, DYN, SPLIT, RESO, LIST and HARM
 
-The inspector dock floats over the graph, at the bottom centre by default. Drag its header to move it; click the header or its chevron to open or close it. Closed, it is a slim bar that still shows the band stepper, the five page tabs and a one-line readout. Its band strip holds one chip per used band (click to select, right-click for the band menu, scroll when there are many) and a **+** key that adds a band. When open, the header also has **On**, **Solo** and **×** (remove the selected band) keys.
+The inspector dock floats over the graph, at the bottom centre by default. Drag its header to move it; click the header or its chevron to open or close it. Closed, it is a slim bar that still shows the band stepper, the six page tabs and a one-line readout. Its band strip holds one chip per used band (click to select, right-click for the band menu, scroll when there are many) and a **+** key that adds a band. When open, the header also has **On**, **Solo** and **×** (remove the selected band) keys.
 
-The five pages are selected by the tabs or by keys 1 to 5:
+The six pages are selected by the tabs or by keys 1 to 6:
 
 - **EQ:** the selected band's filter and routing. Readout: frequency, gain, Q and type.
 - **DYN:** the selected band's dynamics. Readout: E, T and G in whole-number dB (envelope or detected level, threshold, gain change). A dot on the tab shows when the band is dynamic.
 - **SPLIT:** the global transient/tonal engine and the selected band's split. Readout: TRANSIENT and TONAL gains. A dot shows when the band is split.
 - **RESO:** the resonance suppressor. Readout: DEPTH and SHARP, or SUPPRESSOR OFF. A dot shows when the suppressor is on.
 - **LIST:** every used band as a card.
+- **HARM:** the selected band's harmonics. Readout: the four amounts. A dot shows when any of them is above 0.
 
 ![Inspector, EQ page](images/inspector-eq.png)
 
@@ -310,7 +315,31 @@ The suppressor finds narrow resonances and turns them down while they ring. Its 
 
 ### LIST page
 
-The LIST page shows one card per used band: band number and filter type, a power dot that switches it on or off, and rows for F (frequency), G (gain), Q and S (slope), with D and S tags when the band is dynamic or split and a stereo badge (M, S, L, R, MS). Click a card to select the band, double-click it to edit it in the EQ page, drag cards to reorder (swap) bands, double-click empty space to add a band, right-click for the band menu, and use the wheel to scroll.
+The LIST page shows one card per used band: band number and filter type, a power dot that switches it on or off, and rows for F (frequency), G (gain), Q and S (slope), with D, S and H tags when the band is dynamic, split or has harmonics and a stereo badge (M, S, L, R, MS). Click a card to select the band, double-click it to edit it in the EQ page, drag cards to reorder (swap) bands, double-click empty space to add a band, right-click for the band menu, and use the wheel to scroll.
+
+![Inspector, HARM page](images/inspector-harm.png)
+
+### HARM page (band harmonics)
+
+The four knobs add harmonics made from the part of the sound the selected band affects: **2ND**, **3RD**, **4TH** and **5TH**, each from 0 to 100%. All four at 0 is off: the band sounds exactly as it does without them.
+
+- **What feeds them:** the signal after the whole EQ, before WIDTH, PAN and OUTPUT. A boost therefore drives the harmonics harder and a cut drives them less, and the work of dynamics and split is included.
+- **What is added:** only the new harmonics, on top of the EQ's output. They land above the band's range and are not filtered back into it.
+- **Placement:** the band's stereo mode, PAN, On and Solo apply to its harmonics too.
+- **Modes:** they work in every processing mode.
+- **Latency:** they add latency while any amount is above 0, on any band. See Processing modes, latency and linear phase.
+- **AUTO GAIN** follows the EQ curve and does not count the harmonics.
+
+The range that is used depends on the filter type:
+
+| Filter type | Range that makes the harmonics |
+|---|---|
+| Bells, resonances, notches, band passes and all-pass types | around the band's frequency, as wide as its Q sets |
+| Low shelves | below the corner frequency |
+| High shelves | above the corner frequency |
+| High pass | what passes, above the corner frequency |
+| Low pass | what passes, below the corner frequency |
+| Tilts | the whole signal |
 
 ## Instances: the INST menu, switching, renaming and mirroring
 
@@ -373,7 +402,7 @@ Keys for the whole editor window (no Command modifier):
 | C or Space | Open or close the inspector dock |
 | M | Move the dock between its default place and near the top left of the graph |
 | R | Put the dock back at its default place |
-| 1, 2, 3, 4, 5 | EQ, DYN, SPLIT, RESO, LIST pages |
+| 1, 2, 3, 4, 5, 6 | EQ, DYN, SPLIT, RESO, LIST, HARM pages |
 | E | Open or close the DSP ENGINE popover |
 | I | Open or close the MASTER I/O popover |
 | K | Show or hide the piano keyboard |
@@ -384,13 +413,13 @@ Command-key edits: Command+Z undo, Command+Shift+Z or Command+Y redo, Command+C 
 
 ## Parameter reference
 
-OpenEQ exposes 1,354 parameters to the host: 41 for each of the 32 bands (1,312) and 42 global ones. Hosts list them by name, such as "Band 1 Frequency".
+OpenEQ exposes 1,486 parameters to the host: 45 for each of the 32 bands (1,440) and 46 global ones. The 132 harmonics parameters come after all the others, so the order of the first 1,354 is that of 1.2.0. Hosts list them by name, such as "Band 1 Frequency".
 
 ### Per-band naming
 
 Band parameter IDs are `bN_suffix`, where N counts from **0**: band 1 is `b0_`, band 32 is `b31_`. Host names count from 1: "Band 1 ..." to "Band 32 ...". For example, band 5's frequency has the ID `b4_freq` and the name "Band 5 Frequency".
 
-### The 41 per-band parameters
+### The 45 per-band parameters
 
 Default frequency: band n starts at 60 Hz x 1.75^(n-1), limited to 20 kHz (band 1 60 Hz, band 2 105 Hz, band 3 184 Hz, band 4 322 Hz, ... band 11 16.2 kHz, bands 12 to 32 20 kHz). Bands 1 to 3 start on and shown; the others start off.
 
@@ -437,10 +466,14 @@ Default frequency: band n starts at 60 Hz x 1.75^(n-1), limited to 20 kHz (band 
 | `_splitTail` | Split Tail Gain | SPLIT: TONAL, blue node | -30 to +30 dB | 0 dB |
 | `_phase` | Phase | EQ and SPLIT: PHASE | -1 to +1 (shown as %) | 0 (linear) |
 | `_suppress` | Suppressor Focus | RESO: FOCUS Bn | -100% to +100% | 0% |
+| `_harmonic2` | 2nd Harmonic | HARM: 2ND | 0% to 100%, 1% steps | 0% |
+| `_harmonic3` | 3rd Harmonic | HARM: 3RD | 0% to 100%, 1% steps | 0% |
+| `_harmonic4` | 4th Harmonic | HARM: 4TH | 0% to 100%, 1% steps | 0% |
+| `_harmonic5` | 5th Harmonic | HARM: 5TH | 0% to 100%, 1% steps | 0% |
 
 Slope (`_slopeN`) is a normalised 0 to 1 control that sets the filter order. For bells, shelves and notches the readout runs 12 dB/oct at 0, 24 at 0.5, 48 at 0.75 and 96 at 1. For cuts and band pass, 0 is off, 0.5 is 12 dB/oct, 0.75 is 48 and 1 is 96 dB/oct. Typing a number above 1 into the SLOPE knob reads it as dB/oct. For the VT LS type the same control is an attenuation amount (ATTEN).
 
-### The 42 global parameters
+### The 46 global parameters
 
 | ID | Host name | Control | Range | Default |
 |---|---|---|---|---|
@@ -486,6 +519,10 @@ Slope (`_slopeN`) is a normalised 0 to 1 control that sets the filter order. For
 | `impulsePadding` | Impulse Padding | DSP ENGINE: PADDING | Short, Normal, Full | Normal |
 | `digitalPlus` | Digital+ Steps | DSP ENGINE: DIGITAL+ | Off, 1, 2, 3, 4 | Off |
 | `inputGain` | Input Trim | MASTER I/O: TRIM (IN rail pill) | -24 to +24 dB, 1 dB steps | 0 dB |
+| `harmonic2` | Output 2nd Harmonic | MASTER I/O: 2ND | 0% to 100%, 1% steps | 0% |
+| `harmonic3` | Output 3rd Harmonic | MASTER I/O: 3RD | 0% to 100%, 1% steps | 0% |
+| `harmonic4` | Output 4th Harmonic | MASTER I/O: 4TH | 0% to 100%, 1% steps | 0% |
+| `harmonic5` | Output 5th Harmonic | MASTER I/O: 5TH | 0% to 100%, 1% steps | 0% |
 
 Not parameters, and not saved: MONITOR, frequency audition, detector LISTEN, the analyzer view, the graph range, the FFT display settings, the analyzer tilt, Grab and the Keys strip.
 
@@ -499,7 +536,7 @@ Not parameters, and not saved: MONITOR, frequency audition, detector LISTEN, the
 - **Window size:** some hosts do not let plug-in windows resize or go full screen. Use the GUI scale setting instead.
 - **Track names:** the instance menu uses the track name and colour when the host reports them. Not every host does, and some Audio Unit hosts do not; use Rename there.
 - **Process isolation:** hosts that run each plug-in in its own process (or sandbox) cannot list other instances in the INST menu, and mirroring is then not available.
-- **Automation:** all 1,354 parameters can be automated. Automation is not recorded in OpenEQ's undo history.
+- **Automation:** all 1,486 parameters can be automated. Automation is not recorded in OpenEQ's undo history.
 
 ## Known issues
 

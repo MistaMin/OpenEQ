@@ -1613,17 +1613,18 @@ impl AlphaCanvas {
                 }
                 let idx = y as usize * self.w + x as usize;
                 let alpha = cov * cc;
+                // Alpha stays: a shadow on an opaque panel must not let the graph below show through.
                 if tinted {
                     let a = alpha.clamp(0.0, 1.0);
                     let ch = |s: u8, dv: u32| (dv as f32 * (1.0 - a * (1.0 - s as f32 / 255.0))).round() as u32;
                     let dv = self.px[idx];
                     let (dr, dg, db) = ((dv >> 16) & 255, (dv >> 8) & 255, dv & 255);
-                    self.px[idx] = ((dv >> 24).saturating_sub((a * 255.0).round() as u32) << 24) | (ch(color.r(), dr) << 16) | (ch(color.g(), dg) << 8) | ch(color.b(), db);
+                    self.px[idx] = (dv & 0xff00_0000) | (ch(color.r(), dr) << 16) | (ch(color.g(), dg) << 8) | ch(color.b(), db);
                 } else {
                     let inv = 1.0 - alpha.clamp(0.0, 1.0);
                     let dv = self.px[idx];
                     let scale_c = |v: u32| (v as f32 * inv).round() as u32;
-                    self.px[idx] = (scale_c(dv >> 24) << 24) | (scale_c((dv >> 16) & 255) << 16) | (scale_c((dv >> 8) & 255) << 8) | scale_c(dv & 255);
+                    self.px[idx] = (dv & 0xff00_0000) | (scale_c((dv >> 16) & 255) << 16) | (scale_c((dv >> 8) & 255) << 8) | scale_c(dv & 255);
                 }
             }
         }
@@ -2150,6 +2151,22 @@ mod tests {
         let (red, green, count) = baked_clip_pixels(&baked);
         assert_eq!(count, 5000, "updated clipped fill keeps only the clip rect");
         assert!(green > 0 && red == 0, "updated clipped fill rendered green");
+    }
+
+    #[test]
+    fn a_shadow_on_baked_chrome_darkens_a_panel_and_keeps_it_opaque() {
+        let panel = |shadow: bool| {
+            let mut scene = Scene::new();
+            scene.fill_rect(Rect::new(0.0, 0.0, 200.0, 100.0), C(0xff808080), C(0xff808080), true);
+            if shadow {
+                scene.shadow_round(Rect::new(80.0, 30.0, 40.0, 40.0), 8.0, 12.0, C(0x80000000));
+            }
+            let baked = BakedChrome::bake(&scene, 1.0, (0.0, 0.0, 200.0, 100.0)).expect("baked chrome");
+            baked.images().iter().flat_map(|(i, _)| i.px.iter().copied()).collect::<Vec<u32>>()
+        };
+        let (plain, shaded) = (panel(false), panel(true));
+        assert!(plain.iter().zip(&shaded).all(|(a, b)| a >> 24 == b >> 24), "the graph shows through the shadow");
+        assert!(plain.iter().zip(&shaded).any(|(a, b)| (b & 255) + 32 < a & 255), "no shadow");
     }
 
     #[test]
