@@ -1,6 +1,6 @@
 //! The floating inspector, one dock of constant height: the band strip, the header and the EQ, DYN,
-//! SPLIT, RESO and LIST pages (FloatingInspector, BandControlPanel, DynamicsPanel, SplitGlobalPanel,
-//! SpectralPanel, BandListStrip), and the settings sheet (SettingsPanel).
+//! SPLIT, RESO, LIST and HARM pages (FloatingInspector, BandControlPanel, DynamicsPanel,
+//! SplitGlobalPanel, SpectralPanel, BandListStrip), and the settings sheet (SettingsPanel).
 
 use super::actions::*;
 use super::fmt;
@@ -9,7 +9,7 @@ use super::theme::{self, alpha, brighter};
 use super::widgets::{Hit, Kind, Region, Ui};
 use super::{DynView, OpenEqEditor, Tab};
 use crate::dsp::response_model::{self as rm, FilterType};
-use crate::params::{band as bk, bp, g, FILTER_TYPES, NUM_BANDS, STEREO_MODES};
+use crate::params::{band as bk, bp, g, hp, FILTER_TYPES, NUM_BANDS, NUM_HARMONICS, STEREO_MODES};
 use crate::settings;
 use openplugin::dri::goodlookindri::color::Color as C;
 use openplugin::dri::goodlookindri::scene::{Point, Scene};
@@ -22,6 +22,16 @@ const CHIP_GAP: f32 = 4.0;
 const CARD_HEAD: f32 = 30.0;
 /// The suppressor's purple.
 const RESO: C = C(0xffb58cff);
+/// The amber of drive and harmonics.
+pub const HARM: C = C(0xfff59e0b);
+pub const HARMONICS: [&str; NUM_HARMONICS] = ["2ND", "3RD", "4TH", "5TH"];
+/// The dock's pages in tab order: keys 1 to 6 and the buttons from B_TAB0 pick by place here.
+pub const TABS: [Tab; 6] = [Tab::Eq, Tab::Dyn, Tab::Split, Tab::Spec, Tab::List, Tab::Harm];
+
+/// Any of the four harmonic amounts from parameter `first` is above 0.
+pub fn harmonics_on(v: impl Fn(usize) -> f32, first: usize) -> bool {
+    (first..first + NUM_HARMONICS).any(|i| v(i) > 0.0)
+}
 
 pub fn inspector_body(r: R) -> R {
     gfx::reduced((r.0, r.1 + BAND_STRIP_H + HEADER_H, r.2, (r.3 - BAND_STRIP_H - HEADER_H).max(0.0)), 6.0, 4.0)
@@ -98,6 +108,7 @@ pub fn paint_inspector(ed: &mut OpenEqEditor, s: &mut Scene, ui: &mut Ui, r: R) 
         Tab::Split => paint_split(ed, s, ui, body),
         Tab::Spec => paint_spec(ed, s, ui, body),
         Tab::List => paint_list(ed, s, ui, body),
+        Tab::Harm => paint_harm(ed, s, ui, body),
     }
 }
 
@@ -164,6 +175,7 @@ fn paint_header(ed: &OpenEqEditor, s: &mut Scene, ui: &mut Ui, hr: R, accent: C,
         (Tab::Split, "SPLIT", (54.0, 52.0), (ed.v(bp(b, bk::SPLIT_ON)) > 0.5).then_some(p.split_trans), p.split_trans, "Transient and tonal split (key 3)"),
         (Tab::Spec, "RESO", (52.0, 50.0), (ed.v(g::SPECTRAL_AMOUNT) > 1.0e-4).then_some(RESO), RESO, "Resonance suppressor (key 4)"),
         (Tab::List, "LIST", (46.0, 36.0), None, p.accent_primary, "Every band as a card"),
+        (Tab::Harm, "HARM", (54.0, 50.0), harmonics_on(|i| ed.v(i), hp(b, 0)).then_some(HARM), HARM, "Band harmonics (key 6)"),
     ]
     .map(|(tab, label, (wide, compact), dot, col, tip)| (tab, label, if open { wide } else { compact }, dot, col, tip));
     // Closed, the pills follow the stepper; open, they sit in the middle of the row when there is room.
@@ -207,6 +219,10 @@ fn summary(ed: &OpenEqEditor) -> String {
             } else {
                 "SUPPRESSOR OFF".into()
             }
+        }
+        Tab::Harm => {
+            let amounts: Vec<String> = HARMONICS.iter().enumerate().map(|(k, n)| format!("{n} {}", fmt::percent(ed.v(hp(b, k))))).collect();
+            amounts.join("  ")
         }
         _ => {
             let t = FILTER_TYPES.get(ed.v(bp(b, bk::TYPE)) as usize).copied().unwrap_or("Bell");
@@ -495,6 +511,16 @@ fn paint_spec(ed: &OpenEqEditor, s: &mut Scene, ui: &mut Ui, body: R) {
     ]);
 }
 
+fn paint_harm(ed: &OpenEqEditor, s: &mut Scene, ui: &mut Ui, body: R) {
+    let b = ed.graph.selected;
+    let stereo = (ed.v(bp(b, bk::STEREO)) as i32).clamp(0, 5);
+    let band_on = ed.v(bp(b, bk::ACTIVE)) >= 0.5;
+    ui.card(s, body, &format!("BAND {} HARMONICS", b + 1), HARM, STEREO_MODES[stereo as usize]);
+    let tips = HARMONICS.map(|n| format!("{} harmonic of what this band affects, after the EQ: a boost drives it harder. Any amount adds latency.", n.to_lowercase()));
+    let knobs: [_; NUM_HARMONICS] = std::array::from_fn(|k| (hp(b, k), HARMONICS[k], Kind::Level, HARM, band_on, tips[k].as_str()));
+    knob_row(ui, s, inner(body), false, &knobs);
+}
+
 pub const CARD_W: f32 = 108.0;
 pub const CARD_GAP: f32 = 6.0;
 
@@ -559,9 +585,9 @@ fn paint_list(ed: &OpenEqEditor, s: &mut Scene, ui: &mut Ui, body: R) {
             gfx::text(s, (r.0 + 7.0, y, 10.0, 14.0), k1, 9.0, p.text_dim, Align::Left);
             gfx::text(s, (r.0 + 20.0, y, r.2 - 26.0, 14.0), v1, 10.5, if *en && active { p.text_bright } else { p.text_dim }, Align::Left);
         }
-        // Foot: D and S when the band is dynamic or split, and where it sits in the stereo field.
+        // Foot: D, S and H when the band is dynamic, split or has harmonics, and where it sits in the stereo field.
         let mut tag = (r.0 + 6.0, r.1 + r.3 - 18.0, 13.0, 13.0);
-        for (on, label, c) in [(ed.v(bp(i, bk::DYN_ON)) > 0.5, "D", p.accent_primary), (ed.v(bp(i, bk::SPLIT_ON)) > 0.5, "S", p.split_trans)] {
+        for (on, label, c) in [(ed.v(bp(i, bk::DYN_ON)) > 0.5, "D", p.accent_primary), (ed.v(bp(i, bk::SPLIT_ON)) > 0.5, "S", p.split_trans), (harmonics_on(|k| ed.v(k), hp(i, 0)), "H", HARM)] {
             if on {
                 gfx::fill_round(s, tag, 3.0, alpha(c, 0.22));
                 gfx::text(s, tag, label, 8.5, theme::accent_text(c, 0.1), Align::Centre);
@@ -759,7 +785,7 @@ mod tests {
         }
         ed.band_strip_scroll = 1.0e6;
         let layers = [B_INSPECTOR_BG, B_BAND_STRIP_AREA, B_INSPECTOR_HEADER, B_LIST_AREA].map(Hit::Button);
-        let pages = [(Tab::Eq, DynView::Main), (Tab::Dyn, DynView::Main), (Tab::Dyn, DynView::Detector), (Tab::Split, DynView::Main), (Tab::Spec, DynView::Main), (Tab::List, DynView::Main)];
+        let pages = [(Tab::Eq, DynView::Main), (Tab::Dyn, DynView::Main), (Tab::Dyn, DynView::Detector), (Tab::Split, DynView::Main), (Tab::Spec, DynView::Main), (Tab::List, DynView::Main), (Tab::Harm, DynView::Main)];
         for open in [true, false] {
             for (w, h) in [(640.0, 236.0), (880.0, 236.0)] {
                 for (tab, view) in pages {

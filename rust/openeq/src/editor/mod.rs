@@ -69,6 +69,7 @@ pub enum Tab {
     Split,
     Spec,
     List,
+    Harm,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
