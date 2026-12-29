@@ -602,6 +602,9 @@ impl Engine {
         self.delay_r.fill(0.0);
         self.side_delay_l.fill(0.0);
         self.side_delay_r.fill(0.0);
+        for d in self.dynamics.iter_mut() {
+            d.reset();
+        }
     }
 
     /// After a state load (no audio running): take the new latency configuration at once, so

@@ -99,3 +99,38 @@ fn a_render_quality_of_its_own_keeps_the_start_of_the_render() {
         }
     }
 }
+
+/// The envelopes of a dynamic band are signal memory. A host that activates an instance again
+/// sends a reset without a prepare, so the reset must leave none of the last render behind.
+#[test]
+fn a_reset_forgets_the_dynamics_envelopes() {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+    };
+    let frames = 9600;
+    let input: Vec<Vec<f32>> = (0..2).map(|_| (0..frames).map(|_| 0.5 * next()).collect()).collect();
+    let mut plugin = OpenEQ::default();
+    plugin.set_param("b0_dynOn", 1.0);
+    plugin.set_param("b0_dynAboveOn", 1.0);
+    plugin.set_param("b0_dynBelowOn", 1.0);
+    plugin.set_param("b0_dynThresh", -60.0); // the detector stays above it, so the envelope always acts
+    plugin.set_param("b0_gain", -12.0);
+    plugin.prepare(48000.0, 512, 2); // the values are settled here, so the first render does not glide
+    let render = |plugin: &mut OpenEQ| {
+        let mut buffers = input.clone();
+        for start in (0..frames).step_by(512) {
+            let n = 512.min(frames - start);
+            let mut io: Vec<&mut [f32]> = buffers.iter_mut().map(|c| &mut c[start..start + n]).collect();
+            plugin.process(&mut io, n);
+        }
+        buffers
+    };
+    let first = render(&mut plugin);
+    plugin.reset();
+    let second = render(&mut plugin);
+    assert!(first == second, "a reset kept the envelopes of the render before it");
+}

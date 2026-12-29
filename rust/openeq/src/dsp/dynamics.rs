@@ -456,6 +456,18 @@ impl DynamicsEngine {
         self.reference = 0.0;
     }
 
+    /// The signal memory that `prepare` clears, without the coefficients. `Engine::reset` calls it:
+    /// a host may activate an instance again without preparing it, and the envelopes must not carry on.
+    pub fn reset(&mut self) {
+        for f in self.filters.iter_mut().chain(self.relative_filters.iter_mut()) {
+            f.reset();
+        }
+        self.envelope = 0.0;
+        self.fast_envelope = 0.0;
+        self.gain_level = 0.0;
+        self.reference = 0.0;
+    }
+
     fn set_band_pass(bank: &mut [FloatBiquad; 2], sr: f64, stored_f: &mut f32, stored_q: &mut f32, ready: &mut bool, freq: f64, q: f64) {
         if sr <= 0.0 {
             return;
