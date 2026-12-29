@@ -326,6 +326,7 @@ The four knobs add harmonics made from the part of the sound the selected band a
 - **What feeds them:** the signal after the whole EQ, before WIDTH, PAN and OUTPUT. A boost therefore drives the harmonics harder and a cut drives them less, and the work of dynamics and split is included.
 - **What is added:** the new harmonics, on top of the EQ's output. At high amounts and levels the band's own tone moves a little as well: by up to about 1.4 dB for one band, and more when several bands with harmonics share a frequency. They land above the band's range and are not filtered back into it.
 - **Near full scale:** a band's harmonics grow with the level in its range up to about -3 dBFS. Near and above 0 dBFS they stop growing with it, and the louder the sound gets, the more they fade next to it.
+- **DC:** what the harmonics add has its DC offset removed, for bands and for the main output. An offset already in the sound stays as it is.
 - **Placement:** the band's stereo mode, PAN, On and Solo apply to its harmonics too.
 - **Modes:** they work in every processing mode. The linear-phase modes leave dynamic and all-pass bands out of the EQ, but those bands still add their harmonics.
 - **Latency:** they add latency while any amount is above 0, on any band. See Processing modes, latency and linear phase.
