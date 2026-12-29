@@ -324,7 +324,12 @@ impl LinearPhaseEngine {
         self.shared.hold.store(hold, Ordering::Release);
     }
 
-    /// Test hook: every submitted request has been designed.
+    #[doc(hidden)]
+    pub fn designs_held(&self) -> bool {
+        self.shared.hold.load(Ordering::Acquire)
+    }
+
+    /// Every submitted request has been designed.
     #[doc(hidden)]
     pub fn designs_settled(&self) -> bool {
         self.shared.handled.load(Ordering::Acquire) == self.shared.request_seq.load(Ordering::Acquire)

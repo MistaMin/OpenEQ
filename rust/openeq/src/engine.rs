@@ -15,6 +15,7 @@ use crate::shared::Shared;
 use crate::dsp::halfband::Halfband;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const FREQUENCY_RAMP: f64 = 0.025;
 const GAIN_RAMP: f64 = 0.025;
@@ -1180,6 +1181,14 @@ impl Engine {
             self.curve_submit_pending = true;
         }
         self.submit_linear_phase_request(&params, solo, v);
+        // Offline there is time: the block waits for its kernel instead of running on the previous
+        // one. Not while the test hook holds the worker, where the wait could only time out.
+        if self.non_realtime && linear && !self.linear_phase.designs_held() {
+            let asked = Instant::now();
+            while !self.linear_phase.designs_settled() && asked.elapsed() < Duration::from_secs(1) {
+                std::thread::sleep(Duration::from_millis(1)); // rt-lint: allow(RT-4) offline only
+            }
+        }
 
         self.lookahead_samples = self.latched.lookahead;
         let mut latency = self.lookahead_samples + self.split_delay_samples;
