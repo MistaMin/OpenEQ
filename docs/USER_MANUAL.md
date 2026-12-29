@@ -113,7 +113,7 @@ The I/O key on the OUT rail (or I) opens the MASTER I/O popover. The key is lit 
 | STEREO | WIDTH (0% to 200%), PAN (L100 to R100), SIDE (-100 to +12 dB; the bottom reads -inf and is silence) |
 | COLOUR | DRIVE (0 to 100%, a soft odd-tanh colour run at 2x; 0 is off and adds no latency), then 2ND, 3RD, 4TH and 5TH (0 to 100%, harmonics of the main output; all at 0 is off and adds no latency) |
 
-**Harmonics of the main output:** 2ND, 3RD, 4TH and 5TH each set the amount of one harmonic added to the whole signal. They come right after DRIVE and before the resonance suppressor, and they work with DRIVE at 0 too. To add harmonics to one frequency range only, use the band's HARM page.
+**Harmonics of the main output:** 2ND, 3RD, 4TH and 5TH each set the amount of one harmonic added to the whole signal. The signal itself changes a little too: 3RD and 5TH lower quiet signals (3RD at 100% by 6 dB), and any amount above 0 rounds off peaks near and above 0 dBFS. They come right after DRIVE and before the resonance suppressor, and they work with DRIVE at 0 too. To add harmonics to one frequency range only, use the band's HARM page.
 
 The TRIM pill on the IN rail and the OUT pill on the OUT rail are shortcuts to the two main gains. Every knob: drag up or down to change it, use the mouse wheel, double-click to reset (or to type a value, as set in Settings), or click with the reset modifier (Command by default) to reset. The fine-tune modifier (Shift by default) gives a tenth of the speed. The moving IN and OUT meter readouts show the highest peak since they were last cleared as a whole number of dB; click the readout or the rail header to clear it (the OUT readout turns red and reads CLIP after an overload).
 
@@ -145,7 +145,7 @@ Other sources of latency, added together and reported to the host:
 | Resonance suppressor on (DEPTH above 0%) | 2047 samples at rates up to 50 kHz (about 43 ms at 48 kHz); 4095 up to 100 kHz; 8191 above |
 | Lookahead (GLB on, or any dynamic band with AHEAD above 0) | a fixed 20 ms, whatever the time set |
 | DRIVE above 0 | the delay of its internal 2x oversampler (small) |
-| Harmonics: any amount above 0, on a band or on the main output | the delay of their internal oversampler |
+| Harmonics: any amount above 0, on a band or on the main output | 52 samples for the bands together, and 52 for the main output |
 | 2x OVERSAMPLE | the oversampler's delay; the other delays then count at the doubled rate |
 
 When the latency changes, OpenEQ fades the output down, switches, stays silent for the new delay and fades back in, so a mode change while playing gives a short gap. Hosts that compensate plug-in delay re-align automatically; some only do so when playback restarts.
@@ -324,7 +324,7 @@ The LIST page shows one card per used band: band number and filter type, a power
 The four knobs add harmonics made from the part of the sound the selected band affects: **2ND**, **3RD**, **4TH** and **5TH**, each from 0 to 100%. All four at 0 is off: the band sounds exactly as it does without them.
 
 - **What feeds them:** the signal after the whole EQ, before WIDTH, PAN and OUTPUT. A boost therefore drives the harmonics harder and a cut drives them less, and the work of dynamics and split is included.
-- **What is added:** only the new harmonics, on top of the EQ's output. They land above the band's range and are not filtered back into it.
+- **What is added:** the new harmonics, on top of the EQ's output. At high amounts and levels the band's own tone moves a little as well: by up to about 1.4 dB for one band, and more when several bands with harmonics share a frequency. They land above the band's range and are not filtered back into it.
 - **Placement:** the band's stereo mode, PAN, On and Solo apply to its harmonics too.
 - **Modes:** they work in every processing mode.
 - **Latency:** they add latency while any amount is above 0, on any band. See Processing modes, latency and linear phase.
