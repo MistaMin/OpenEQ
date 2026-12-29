@@ -432,13 +432,12 @@ fn h10_aliasing_of_a_high_sine_stays_low_through_the_whole_plugin() {
     println!("tone     strongest alias below 20 kHz, dB under the tone (all amounts 100 %, -1 dBFS)");
     for freq in [5010.0, 7010.0, 9010.0, 11010.0, 13010.0, 15010.0, 17010.0, 19010.0] {
         let sets: Vec<_> = (0..4).map(|k| (hp_out(k), 100.0)).collect();
-        let out = hear(&sets, freq, 0.89, 0.3);
+        let out = hear(&sets, freq, 0.89, 1.0); // the DC blocker's settling reads as -63 dB after 0.3 s
         let bins = (2..2000).map(|b| b as f64 * 10.0).filter(|f| (f / freq).fract() != 0.0);
         let worst = db(bins.map(|f| level(&out, f)).fold(0.0, f64::max) / level(&out, freq));
         println!("{freq:>6} Hz {worst:>8.1}");
         // What the shaper alone gives at 2x (its unit test measures it): the filters add nothing.
-        let limit = if freq < 12000.0 { -50.0 } else { -38.0 };
-        assert!(worst < limit, "{freq} Hz: alias at {worst} dB");
+        assert!(worst < -75.0, "{freq} Hz: alias at {worst} dB");
     }
 }
 
@@ -459,13 +458,14 @@ fn h11_the_reported_latency_is_the_measured_one_on_and_off() {
     let on_band = (hp(0, 0), 5.0);
     let on_out = (hp_out(0), 5.0);
     let linear = (g::PROCESSING_MODE, 1.0);
-    let cases: [(&str, Sets); 7] = [
+    let cases: [(&str, Sets); 8] = [
         ("off", vec![]),
         ("one band", vec![on_band]),
         ("two bands", vec![on_band, (hp(1, 3), 5.0)]),
         ("main output", vec![on_out]),
         ("bands and main output", vec![on_band, on_out]),
         ("all, linear phase", vec![on_band, on_out, linear]),
+        ("one band, 2x oversampling", vec![on_band, (g::OVERSAMPLE2X, 1.0)]),
         ("all, 2x oversampling", vec![on_band, on_out, (g::OVERSAMPLE2X, 1.0)]),
     ];
     println!("rate   case                       reported  measured");
@@ -613,6 +613,10 @@ fn h13_harmonics_recover_from_nan_and_reset_forgets_everything() {
     let first = render_blocks(&mut p, &input, &[64, 1, 333, 512, 7]);
     p.reset();
     assert!(render_blocks(&mut p, &input, &[64, 1, 333, 512, 7]) == first, "a reset kept something");
+    p.reset();
+    let whole = render_blocks(&mut p, &input, &[512]);
+    let off = whole.iter().flatten().zip(first.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(off < 1.0e-6, "other block lengths, {off} off");
     let mut bad = noise(0.4, 2048).to_vec();
     for (i, v) in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, f32::MIN].into_iter().enumerate() {
         bad[0][100 + 300 * i] = v;
