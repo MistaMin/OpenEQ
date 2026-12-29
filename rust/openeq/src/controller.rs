@@ -2,7 +2,7 @@
 //! the band clipboard, the band operations and the typed instance name. UI and state threads only.
 //! Operations return the parameter writes they need; the editor sends them to the host.
 
-use crate::params::{band as bk, bp, BAND_STRIDE, NUM_BANDS, PARAMS, PARAM_COUNT};
+use crate::params::{band as bk, bp, hp, BAND_STRIDE, NUM_BANDS, NUM_HARMONICS, PARAMS, PARAM_COUNT};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Edit {
@@ -137,8 +137,13 @@ pub fn find_free_band_slot(cur: &[f32]) -> Option<usize> {
     (0..NUM_BANDS).find(|&i| !is_band_used(cur, i))
 }
 
+/// A band's parameters: its block, then its harmonic amounts.
+fn band_indices(i: usize) -> impl Iterator<Item = usize> {
+    (0..BAND_STRIDE).map(move |k| bp(i, k)).chain((0..NUM_HARMONICS).map(move |k| hp(i, k)))
+}
+
 pub fn capture_band(cur: &[f32], i: usize) -> Vec<f32> {
-    cur[bp(i, 0)..bp(i, 0) + BAND_STRIDE].to_vec()
+    band_indices(i).map(|p| cur[p]).collect()
 }
 
 /// A batch of writes applied in order to a working copy, so later operations see earlier ones.
@@ -158,12 +163,18 @@ impl Batch<'_> {
         self.edits.push(Edit { index, value: v });
     }
     pub fn apply_band_values(&mut self, i: usize, values: &[f32], invert_gain: bool) {
-        if i >= NUM_BANDS || values.len() != BAND_STRIDE {
+        if i >= NUM_BANDS || values.len() != BAND_STRIDE + NUM_HARMONICS {
             return;
         }
-        for (k, &v) in values.iter().enumerate() {
-            let v = if invert_gain && k == bk::GAIN { -v } else { v };
-            self.set(bp(i, k), v);
+        for (p, &v) in band_indices(i).zip(values) {
+            let v = if invert_gain && p == bp(i, bk::GAIN) { -v } else { v };
+            self.set(p, v);
+        }
+    }
+    /// A slot given up: the next band added to it starts without harmonics.
+    pub fn clear_harmonics(&mut self, i: usize) {
+        for k in 0..NUM_HARMONICS {
+            self.set(hp(i, k), 0.0);
         }
     }
 }
@@ -225,6 +236,7 @@ pub fn remove_bands(cur: &[f32], indices: &[usize]) -> Vec<Edit> {
         b.set(bp(i, bk::SHOWN), 0.0);
         b.set(bp(i, bk::ACTIVE), 0.0);
         b.set(bp(i, bk::GAIN), 0.0);
+        b.clear_harmonics(i);
     }
     b.edits
 }
@@ -235,6 +247,7 @@ pub fn clear_all_bands(cur: &[f32]) -> Vec<Edit> {
         b.set(bp(i, bk::SHOWN), 0.0);
         b.set(bp(i, bk::ACTIVE), 0.0);
         b.set(bp(i, bk::SOLO), 0.0);
+        b.clear_harmonics(i);
     }
     b.edits
 }
@@ -268,6 +281,7 @@ pub fn sort_bands(cur: &[f32], by_type: bool) -> Vec<Edit> {
         } else {
             b.set(bp(i, bk::ACTIVE), 0.0);
             b.set(bp(i, bk::SHOWN), 0.0);
+            b.clear_harmonics(i);
         }
     }
     b.edits
@@ -352,6 +366,43 @@ mod tests {
         assert_eq!(slot, 3); // bands 0..2 are on by default
         let (slot, edits) = split_band(&cur, 0).unwrap();
         assert!(edits.contains(&Edit { index: bp(slot, bk::STEREO), value: 4.0 }));
+    }
+
+    #[test]
+    fn band_operations_and_ab_carry_the_harmonics() {
+        let mut cur = defaults();
+        cur[bp(0, bk::STEREO)] = 3.0; // Left, so it can be split
+        cur[bp(1, bk::FREQ)] = 30.0; // sorts before band 0
+        for k in 0..NUM_HARMONICS {
+            cur[hp(0, k)] = 10.0 + k as f32;
+        }
+        let after = |edits: &[Edit]| {
+            let mut v = cur.clone();
+            edits.iter().for_each(|e| v[e.index] = e.value);
+            v
+        };
+        let amounts = |v: &[f32], i: usize| [0, 1, 2, 3].map(|k| v[hp(i, k)]);
+        let (set, zero) = ([10.0, 11.0, 12.0, 13.0], [0.0; 4]);
+        let (slot, edits) = duplicate_band(&cur, 0, false).unwrap();
+        assert_eq!(amounts(&after(&edits), slot), set, "duplicate");
+        let (slot, edits) = split_band(&cur, 0).unwrap();
+        assert_eq!(amounts(&after(&edits), slot), set, "split");
+        let (slot, edits) = paste_band(&cur, &capture_band(&cur, 0), 2, true).unwrap();
+        assert_eq!(amounts(&after(&edits), slot), set, "paste");
+        let swapped = after(&swap_bands(&cur, 0, 5));
+        assert_eq!((amounts(&swapped, 0), amounts(&swapped, 5)), (zero, set), "swap");
+        let sorted = after(&sort_bands(&cur, false));
+        assert_eq!((amounts(&sorted, 0), amounts(&sorted, 1)), (zero, set), "sort");
+        assert_eq!(amounts(&after(&remove_bands(&cur, &[0])), 0), zero, "remove");
+        assert_eq!(amounts(&after(&clear_all_bands(&cur)), 0), zero, "clear");
+        assert_eq!(amounts(&after(&factory_preset(&cur, 1)), 0), zero, "factory preset");
+
+        let mut c = Controller::default();
+        c.copy_ab_to_other(&defaults());
+        let b = after(&c.switch_ab(&cur));
+        assert_eq!(amounts(&b, 0), zero, "B");
+        let back = c.switch_ab(&b);
+        assert_eq!([0, 1, 2, 3].map(|k| back.iter().find(|e| e.index == hp(0, k)).unwrap().value), set, "A again");
     }
 
     #[test]

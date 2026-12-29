@@ -15,7 +15,7 @@
 
 use openeq::OpenEQ;
 use openeq::dsp::response_model::StereoMode;
-use openeq::params::{band as bk, bp, g, NUM_BANDS};
+use openeq::params::{band as bk, bp, g, hp, hp_out, NUM_BANDS};
 use openeq::shared::Shared;
 use openplugin::prelude::*;
 use std::collections::BTreeMap;
@@ -48,6 +48,9 @@ struct Scenario {
     /// Signed zeros and subnormals in the input (see `special`).
     special: bool,
 }
+
+/// Scenarios newer than the first golden file: one that lacks them says so without failing.
+const HARMONICS: &str = "harmonics-";
 
 const MIXED: [usize; 12] = [64, 1, 333, 512, 7, 1000, 2048, 32, 128, 256, 4096, 96];
 
@@ -442,6 +445,21 @@ fn scenarios() -> Vec<Scenario> {
 
     // Every band off: the fixed cost of a block (sanitizing, meters, analyzers, hand-off).
     v.push(sc("idle/48k/64/st+sc2", a48, 2, 2, fixed(64, 1.0, a48), only(&[])));
+
+    // Harmonics over the same 32 bands, so the bench cases differ by the harmonics alone.
+    for (name, count, main) in [("0", 0, false), ("1", 1, false), ("8", 8, false), ("32", 32, false), ("main", 0, true)] {
+        let types: Vec<usize> = (0..32).map(|k| [0, 1, 2, 3, 4, 5, 7, 9][k % 8]).collect();
+        let mut s = sc(&format!("{HARMONICS}{name}/48k/64/st"), a48, 2, 0, fixed(64, 0.6, a48), only(&type_bands(0, &types, 0)));
+        s.setup.extend((0..count).flat_map(|i| (0..4).map(move |k| (hp(i, k), 30.0 + 10.0 * k as f32))));
+        if main {
+            s.setup.extend((0..4).map(|k| (hp_out(k), 50.0)));
+        }
+        if count > 0 || main {
+            let at = |k: usize| if main { hp_out(k) } else { hp(0, k) };
+            s.events = vec![(100, Ev::Set(at(0), 90.0)), (150, Ev::Set(at(1), 0.0)), (200, Ev::Set(bp(0, bk::FREQ), 900.0)), (250, Ev::Set(bp(0, bk::ACTIVE), 0.0)), (300, Ev::Set(bp(0, bk::ACTIVE), 1.0)), (350, Ev::Reset)];
+        }
+        v.push(s);
+    }
 
     // 0 dB bands in every placement, fading and changing, over signed zeros and subnormals: what
     // the band chain may pass through unfiltered and what it must not.
@@ -943,6 +961,7 @@ fn main() -> std::process::ExitCode {
         let mut verdict = String::from("recorded");
         if let Some(gold) = &golden {
             verdict = match gold.get(&s.name) {
+                None if s.name.starts_with(HARMONICS) => "NEW, not in the golden file".into(),
                 None => {
                     failures += 1;
                     "MISSING from the golden file".into()

@@ -309,6 +309,10 @@ impl Plugin for OpenEQ {
         self.engine.latency()
     }
 
+    fn tail(&self) -> Tail {
+        Tail::from_samples(self.engine.tail_samples())
+    }
+
     fn max_latency(&self) -> Option<usize> {
         None
     }
