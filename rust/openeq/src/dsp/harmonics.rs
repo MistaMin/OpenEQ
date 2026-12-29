@@ -200,6 +200,8 @@ struct Lane {
     gain: [f32; 2],
     filter: [Svf; 2],
     tuned: Option<(u32, u32)>,
+    /// How far Q has fallen since the filters started (see `signal`).
+    q_fall: f32,
     shaper: [Shaper; 2],
     /// The filters and shapers missed samples since they last ran.
     stale: bool,
@@ -354,10 +356,13 @@ impl Lane {
         if std::mem::take(&mut self.stale) {
             self.shaper = Default::default();
             self.filter.iter_mut().for_each(Svf::reset);
+            (self.tuned, self.q_fall) = (None, 1.0);
         }
         let key = (s.frequency.to_bits(), s.q.to_bits());
         if same && self.tuned != Some(key) {
-            self.tuned = Some(key);
+            if let (Some((_, q)), Range::Around) = (self.tuned.replace(key), self.range) {
+                self.q_fall *= f32::from_bits(q) / s.q;
+            }
             let butterworth = std::f32::consts::FRAC_1_SQRT_2;
             let tune = match self.range {
                 Range::Whole => None,
@@ -415,6 +420,8 @@ impl Lane {
         // Locals, so the loop keeps them in registers.
         let (mut filter, mut shaper) = (self.filter[k].clone(), self.shaper[k]);
         let (mut c, mut gain) = (run.coefficients, run.gain[k]);
+        // The band pass scales its output by 1 / Q, a jump for each step of Q: its input takes the step.
+        let (fall, rise) = (self.q_fall, 1.0 / self.q_fall);
         for (i, x) in input.enumerate() {
             if moving {
                 for (c, step) in c.iter_mut().zip(run.coefficient_step) {
@@ -423,7 +430,7 @@ impl Lane {
                 shaper.follow(c);
             }
             gain += run.gain_step[k];
-            let x = if whole { x } else { filter.process_sample(x) };
+            let x = if whole { x } else { filter.process_sample(x * fall) * rise };
             add(i, gain * shaper.difference(x as f64, c, run.parallel, rail, dc_pole) as f32);
         }
         (self.filter[k], self.shaper[k]) = (filter, shaper);

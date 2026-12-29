@@ -447,12 +447,15 @@ fn scenarios() -> Vec<Scenario> {
     v.push(sc("idle/48k/64/st+sc2", a48, 2, 2, fixed(64, 1.0, a48), only(&[])));
 
     // Harmonics over the same 32 bands, so the bench cases differ by the harmonics alone.
-    for (name, count, main) in [("0", 0, false), ("1", 1, false), ("8", 8, false), ("32", 32, false), ("main", 0, true)] {
+    for (name, count, main) in [("0", 0, false), ("1", 1, false), ("8", 8, false), ("32", 32, false), ("main", 0, true), ("drive-main", 0, true)] {
         let types: Vec<usize> = (0..32).map(|k| [0, 1, 2, 3, 4, 5, 7, 9][k % 8]).collect();
         let mut s = sc(&format!("{HARMONICS}{name}/48k/64/st"), a48, 2, 0, fixed(64, 0.6, a48), only(&type_bands(0, &types, 0)));
         s.setup.extend((0..count).flat_map(|i| (0..4).map(move |k| (hp(i, k), 30.0 + 10.0 * k as f32))));
         if main {
             s.setup.extend((0..4).map(|k| (hp_out(k), 50.0)));
+        }
+        if name == "drive-main" {
+            s.setup.push((g::DRIVE, 0.4));
         }
         if count > 0 || main {
             let at = |k: usize| if main { hp_out(k) } else { hp(0, k) };

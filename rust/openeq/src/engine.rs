@@ -15,6 +15,7 @@ use crate::shared::Shared;
 use crate::dsp::halfband::Halfband;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const FREQUENCY_RAMP: f64 = 0.025;
 const GAIN_RAMP: f64 = 0.025;
@@ -154,17 +155,15 @@ fn output_harmonics(v: &[f32]) -> [f32; 4] {
     std::array::from_fn(|k| v[hp_out(k)] / 100.0)
 }
 
-/// The range a band's harmonics come from, and its Q for `Range::Around`.
-fn harmonic_range(ty: FilterType, q: f32) -> (Range, f32) {
+/// The range a band's harmonics come from.
+fn harmonic_range(ty: FilterType) -> Range {
     use FilterType as F;
-    let traits = rm::type_traits(ty);
-    let range = match traits.base {
+    match rm::shape_of(ty) {
         F::LowShelf | F::GLowShelf | F::HighCut | F::BrickwallHighCut => Range::Below,
         F::HighShelf | F::GHighShelf | F::LowCut | F::BrickwallLowCut => Range::Above,
         F::TiltShelf | F::FlatTilt => Range::Whole,
         _ => Range::Around,
-    };
-    (range, rm::clamp_q(if traits.fixed_q > 0.0 { traits.fixed_q } else { q * traits.q_scale }))
+    }
 }
 
 pub fn is_audible(b: &BandState, any_solo: bool) -> bool {
@@ -1180,6 +1179,14 @@ impl Engine {
             self.curve_submit_pending = true;
         }
         self.submit_linear_phase_request(&params, solo, v);
+        // Offline there is time: the block waits for its kernel instead of running on the previous
+        // one. Not while the test hook holds the worker, where the wait could only time out.
+        if self.non_realtime && linear && !self.linear_phase.designs_held() {
+            let asked = Instant::now();
+            while !self.linear_phase.designs_settled() && asked.elapsed() < Duration::from_secs(1) {
+                std::thread::sleep(Duration::from_millis(1)); // rt-lint: allow(RT-4) offline only
+            }
+        }
 
         self.lookahead_samples = self.latched.lookahead;
         let mut latency = self.lookahead_samples + self.split_delay_samples;
@@ -1546,7 +1553,6 @@ impl Engine {
         }
         let settings: [HarmonicSettings; NUM_BANDS] = std::array::from_fn(|i| {
             let (b, band, mix) = (&params[i], &self.bands[i], mixes[i].end);
-            let (range, q) = harmonic_range(b.ty, band.q());
             let gains = match b.stereo_mode {
                 StereoMode::Stereo | StereoMode::MidSide if buf.len() > 1 => {
                     let (wa, wb) = rm::pan_weights(b.pan);
@@ -1554,7 +1560,7 @@ impl Engine {
                 }
                 _ => [mix; 2],
             };
-            HarmonicSettings { amounts: b.harmonics, range, frequency: band.frequency(), q, mode: b.stereo_mode, gains }
+            HarmonicSettings { amounts: b.harmonics, range: harmonic_range(b.ty), frequency: band.frequency(), q: band.q(), mode: b.stereo_mode, gains }
         });
         let (a, b) = buf.split_at_mut(1);
         self.band_harmonics.process(&mut a[0][off..off + n], b.first_mut().map(|r| &mut r[off..off + n]), &settings);
