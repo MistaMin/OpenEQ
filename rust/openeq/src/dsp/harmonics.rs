@@ -195,6 +195,7 @@ struct Lane {
     /// What the lane runs; a change fades out, then takes over.
     range: Range,
     mode: StereoMode,
+    gains: [f32; 2],
     amounts: [Smoothed; 4],
     engage: Smoothed,
     gain: [f32; 2],
@@ -337,7 +338,10 @@ impl Lane {
         }
         let same = self.range == s.range && self.mode == mode;
         self.engage.set_target(if on && same { 1.0 } else { 0.0 });
-        if on {
+        if same {
+            self.gains = s.gains;
+        }
+        if on && same {
             for (a, &v) in self.amounts.iter_mut().zip(&s.amounts) {
                 a.set_target(v);
             }
@@ -346,7 +350,7 @@ impl Lane {
         self.amounts.iter_mut().for_each(|a| _ = a.skip(n as i32));
         let end = Shaper::coefficients(self.amounts.map(|a| a.current()), parallel);
         let engage = self.engage.skip(n as i32);
-        let to = s.gains.map(|g| g * engage);
+        let to = self.gains.map(|g| g * engage);
         let from = std::mem::replace(&mut self.gain, to);
         let gain = if snap { to } else { from };
         if gain == [0.0; 2] && to == [0.0; 2] {

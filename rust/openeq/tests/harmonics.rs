@@ -585,6 +585,23 @@ fn h12_moving_the_frequency_or_q_of_a_sounding_band_moves_its_range_without_a_cl
     assert!(clicks.is_empty(), "{clicks:?}");
 }
 
+/// Panned hard to one side the other has no harmonics, and Side has none in a mono signal: a fade of
+/// the old mode with the new one's gains would sound there.
+#[test]
+fn h12_a_new_stereo_mode_brings_nothing_to_a_silent_channel() {
+    let input = sine(1000.0, 0.5, 24000);
+    for (pan, silent) in [(100.0, 0), (-100.0, 1)] {
+        let mut p = plugin(&[band(0, 0, 1000.0, 0.0, 1.0), vec![(hp(0, 0), 100.0), (bp(0, bk::PAN), pan)]].concat());
+        let late = p.latency();
+        render(&mut p, &[input.clone(), input.clone()]);
+        set(&mut p, &[(bp(0, bk::STEREO), 2.0)]);
+        let out = render(&mut p, &[input.clone(), input.clone()]);
+        // The input is a whole number of periods, so it follows itself.
+        let added = (0..24000).map(|i| (out[silent][i] - input[(i + 24000 - late) % 24000]).abs()).fold(0.0, f32::max);
+        assert!(added < 1.0e-4, "pan {pan}: {added} on the silent channel");
+    }
+}
+
 #[test]
 fn h12_harmonics_follow_the_band_to_its_new_frequency() {
     let mut sets = band(0, 0, 1000.0, 0.0, 8.0);
