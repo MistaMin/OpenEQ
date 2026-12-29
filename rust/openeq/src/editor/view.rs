@@ -693,7 +693,7 @@ fn paint_io_popover(s: &mut Scene, ui: &mut Ui, r: R) {
     ui.card(s, b, "COLOUR", colour, "drive, then harmonics");
     let tips = panels::HARMONICS.map(|n| format!("{} harmonic of the main output, after Drive. Any amount adds latency.", n.to_lowercase()));
     let harmonic = |k: usize| (hp_out(k), panels::HARMONICS[k], Kind::Level, colour, tips[k].as_str());
-    let drive = (g::DRIVE, "DRIVE", Kind::Attenuation, colour, "Drive: an odd tanh colour at 2x. Zero is a bypass.");
+    let drive = (g::DRIVE, "DRIVE", Kind::Attenuation, colour, "Drive: an odd tanh colour at 16x. Zero is a bypass.");
     card_knobs(s, ui, b, &[drive, harmonic(0), harmonic(1), harmonic(2), harmonic(3)]);
 }
 

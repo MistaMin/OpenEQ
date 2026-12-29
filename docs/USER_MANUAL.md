@@ -111,7 +111,7 @@ The I/O key on the OUT rail (or I) opens the MASTER I/O popover. The key is lit 
 |---|---|
 | LEVEL | AUTO GAIN (on/off), TRIM (-24 to +24 dB), OUTPUT (-24 to +24 dB), SCALE (-200% to +200%) |
 | STEREO | WIDTH (0% to 200%), PAN (L100 to R100), SIDE (-100 to +12 dB; the bottom reads -inf and is silence) |
-| COLOUR | DRIVE (0 to 100%, a soft odd-tanh colour run at 2x; 0 is off and adds no latency), then 2ND, 3RD, 4TH and 5TH (0 to 100%, harmonics of the main output; all at 0 is off and adds no latency) |
+| COLOUR | DRIVE (0 to 100%, a soft odd-tanh colour run at 16x; 0 is off and adds no latency), then 2ND, 3RD, 4TH and 5TH (0 to 100%, harmonics of the main output; all at 0 is off and adds no latency) |
 
 **Harmonics of the main output:** 2ND, 3RD, 4TH and 5TH each set the amount of one harmonic added to the whole signal. The signal itself changes a little too: 3RD and 5TH lower quiet signals (3RD at 100% by 6 dB), and any amount above 0 rounds off peaks near and above 0 dBFS. They come right after DRIVE and before the resonance suppressor, and they work with DRIVE at 0 too. To add harmonics to one frequency range only, use the band's HARM page.
 
@@ -144,7 +144,7 @@ Other sources of latency, added together and reported to the host:
 | Any band split (Zero Latency mode) | 1791 samples, about 37 ms at 48 kHz |
 | Resonance suppressor on (DEPTH above 0%) | 2047 samples at rates up to 50 kHz (about 43 ms at 48 kHz); 4095 up to 100 kHz; 8191 above |
 | Lookahead (GLB on, or any dynamic band with AHEAD above 0) | a fixed 20 ms, whatever the time set |
-| DRIVE above 0 | the delay of its internal 2x oversampler (small) |
+| DRIVE above 0 | the delay of its internal oversampler (small) |
 | Harmonics: any amount above 0, on a band or on the main output | 55 samples for the bands together, and 55 for the main output |
 | 2x OVERSAMPLE | the oversampler's delay; the other delays then count at the doubled rate |
 
@@ -234,7 +234,7 @@ The IN rail ends in a TRIM pill and the OUT rail in an OUT pill, both opening a 
 | STEREO | WIDTH: 0% mono, 100% unchanged, 200% wide | 0% to 200% | 100% |
 | STEREO | PAN: output balance | L100 to R100 | C |
 | STEREO | SIDE: level of the side signal; the bottom of the range (shown "-inf") is silence | -100 to +12 dB | 0 dB |
-| COLOUR | DRIVE: soft saturation (odd tanh, run at 2x). 0 is off and adds no latency | 0 to 100% | 0% |
+| COLOUR | DRIVE: soft saturation (odd tanh, run at 16x). 0 is off and adds no latency | 0 to 100% | 0% |
 | COLOUR | 2ND, 3RD, 4TH, 5TH: harmonics of the main output, after DRIVE. All at 0 is off and adds no latency | 0 to 100% each | 0% |
 
 ## The floating inspector dock: EQ, DYN, SPLIT, RESO, LIST and HARM

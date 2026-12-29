@@ -19,26 +19,26 @@ pub fn any(amounts: &[f32; 4]) -> bool {
 }
 
 /// Points of the curve per sample of the doubled rate.
-const FINE: usize = 8;
+pub(super) const FINE: usize = 8;
 /// Samples each point is interpolated from, and samples whose points are averaged into one.
-const UP: usize = 8;
-const DOWN: usize = 6;
+pub(super) const UP: usize = 8;
+pub(super) const DOWN: usize = 6;
 
 /// The curve is computed at `FINE` points per sample: products that would fold back into the audio
 /// band lie between the samples, and averaging the points removes them before they can.
 #[derive(Clone, Default)]
-struct Grid {
+pub(super) struct Grid {
     up: [[f32; FINE]; UP],
     down: [[f32; FINE]; DOWN],
 }
 
 impl Grid {
     /// Interpolation and averaging together, in samples of the doubled rate.
-    const DELAY: usize = (UP + DOWN) / 2 - 1;
+    pub(super) const DELAY: usize = (UP + DOWN) / 2 - 1;
 
     /// Low-passes at half the doubled rate; the attenuations give them the lengths `UP` and `DOWN`.
     /// Frequencies are in units of the doubled rate, so one grid serves every sample rate. Allocates.
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let taps = |attenuation, gain| {
             let kind = FirKind::LowPass { cutoff_hz: 0.5 };
             let taps = design_kaiser(kind, FINE as f64, attenuation, 0.5625).expect("a valid low-pass");
@@ -55,13 +55,13 @@ impl Grid {
 
     /// The points of one sample, from the newest `UP` samples, oldest first.
     #[inline(always)]
-    fn points(&self, x: &[f32]) -> [f32; FINE] {
+    pub(super) fn points(&self, x: &[f32]) -> [f32; FINE] {
         weigh(&self.up, x.iter().map(|&x| [x; FINE]))
     }
 
     /// One sample from the points of the newest `DOWN` ones, oldest first.
     #[inline(always)]
-    fn mean(&self, points: &[[f32; FINE]]) -> f32 {
+    pub(super) fn mean(&self, points: &[[f32; FINE]]) -> f32 {
         weigh(&self.down, points.iter().copied()).iter().sum()
     }
 }
