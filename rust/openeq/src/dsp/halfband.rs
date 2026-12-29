@@ -1,16 +1,18 @@
-//! The SDK's minimum-phase half-band (`openplugin::dsp::MinPhaseHalfband`) with bit-identical
-//! output, computed LANES outputs at a time: every output is still its own sum taken in tap order
-//! from -0.0 (what `Iterator::sum` does), so only independent sums share a vector, never one sum.
+//! 2x half-bands: the SDK's minimum-phase one (`openplugin::dsp::MinPhaseHalfband`) with bit-identical
+//! output, and a linear-phase one. Computed LANES outputs at a time: every output is still its own
+//! sum taken in tap order from -0.0 (what `Iterator::sum` does), so only independent sums share a vector, never one sum.
 
-use openplugin::dsp::MinPhaseHalfband;
+use openplugin::dsp::{design_kaiser, fir_group_delay, FirKind, MinPhaseHalfband};
 
 const LANES: usize = 16;
 /// Input samples per pass; longer calls run in passes (an FIR's output only depends on history).
 const PIECE: usize = 1024;
+/// 105 taps at the doubled rate, once up and once down.
+pub const LINEAR_LATENCY: usize = 52;
 
 #[derive(Clone, Debug)]
 pub struct Halfband {
-    filter: MinPhaseHalfband,
+    taps: Vec<f32>,
     even: Vec<f32>,
     odd: Vec<f32>,
     /// Upsampler input: the k - 1 previous samples, then the current pass.
@@ -24,8 +26,17 @@ pub struct Halfband {
 impl Halfband {
     /// `MinPhaseHalfband::design`. Allocates.
     pub fn design(sample_rate: f64, passband_hz: f64, stopband_db: f64) -> Option<Self> {
-        let filter = MinPhaseHalfband::design(sample_rate, passband_hz, stopband_db).ok()?;
-        let taps = filter.taps();
+        Some(Self::from_taps(MinPhaseHalfband::design(sample_rate, passband_hz, stopband_db).ok()?.taps().to_vec()))
+    }
+
+    /// A linear-phase filter, flat to 0.45 of the base rate. Up and down together delay by
+    /// `LINEAR_LATENCY` base samples at every frequency and rate. Allocates.
+    pub fn linear(sample_rate: f64) -> Option<Self> {
+        let kind = FirKind::LowPass { cutoff_hz: 0.5 * sample_rate };
+        Some(Self::from_taps(design_kaiser(kind, 2.0 * sample_rate, 82.0, 0.1 * sample_rate).ok()?))
+    }
+
+    fn from_taps(taps: Vec<f32>) -> Self {
         let k = taps.len().div_ceil(2);
         // The SDK pads the odd phase with a zero tap when the length is odd; that tap stays in the
         // sum (0 * x can still change a zero's sign).
@@ -38,11 +49,11 @@ impl Halfband {
             }
         }
         let room = k + PIECE + LANES;
-        Some(Self { filter, even, odd, up: vec![0.0; room], down_even: vec![0.0; room], down_odd: vec![0.0; room] })
+        Self { taps, even, odd, up: vec![0.0; room], down_even: vec![0.0; room], down_odd: vec![0.0; room] }
     }
 
     pub fn group_delay_base_samples(&self, freq_hz: f64, sample_rate: f64) -> f64 {
-        self.filter.group_delay_base_samples(freq_hz, sample_rate)
+        fir_group_delay(&self.taps, freq_hz / (2.0 * sample_rate)) / 2.0
     }
 
     pub fn reset(&mut self) {

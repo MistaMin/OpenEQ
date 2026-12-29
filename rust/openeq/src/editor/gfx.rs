@@ -1580,7 +1580,6 @@ impl AlphaCanvas {
         let (cx, cy, hx, hy, r) = (rx + rw * 0.5, ry + rh * 0.5, rw * 0.5, rh * 0.5, radius * self.scale);
         let k = std::f32::consts::FRAC_1_SQRT_2 / sg;
         let af = color.alpha_f();
-        let tinted = color.r() != 0 || color.g() != 0 || color.b() != 0;
         for y in y0..y1 {
             let py = y as f32 + 0.5;
             for x in x0..x1 {
@@ -1613,18 +1612,17 @@ impl AlphaCanvas {
                 }
                 let idx = y as usize * self.w + x as usize;
                 let alpha = cov * cc;
-                if tinted {
-                    let a = alpha.clamp(0.0, 1.0);
-                    let ch = |s: u8, dv: u32| (dv as f32 * (1.0 - a * (1.0 - s as f32 / 255.0))).round() as u32;
-                    let dv = self.px[idx];
-                    let (dr, dg, db) = ((dv >> 16) & 255, (dv >> 8) & 255, dv & 255);
-                    self.px[idx] = ((dv >> 24).saturating_sub((a * 255.0).round() as u32) << 24) | (ch(color.r(), dr) << 16) | (ch(color.g(), dg) << 8) | ch(color.b(), db);
-                } else {
-                    let inv = 1.0 - alpha.clamp(0.0, 1.0);
-                    let dv = self.px[idx];
-                    let scale_c = |v: u32| (v as f32 * inv).round() as u32;
-                    self.px[idx] = (scale_c(dv >> 24) << 24) | (scale_c((dv >> 16) & 255) << 16) | (scale_c((dv >> 8) & 255) << 8) | scale_c(dv & 255);
-                }
+                // It darkens the panel here, and covers the graph where the panel lets it through.
+                let a = alpha.clamp(0.0, 1.0);
+                let dv = self.px[idx];
+                let da = dv >> 24;
+                let through = a * (255 - da) as f32;
+                let ch = |s: u8, dv: u32| {
+                    let s = s as f32 / 255.0;
+                    (dv as f32 * (1.0 - a * (1.0 - s)) + through * s).round() as u32
+                };
+                let (dr, dg, db) = ((dv >> 16) & 255, (dv >> 8) & 255, dv & 255);
+                self.px[idx] = ((da + through.round() as u32) << 24) | (ch(color.r(), dr) << 16) | (ch(color.g(), dg) << 8) | ch(color.b(), db);
             }
         }
     }
@@ -2150,6 +2148,27 @@ mod tests {
         let (red, green, count) = baked_clip_pixels(&baked);
         assert_eq!(count, 5000, "updated clipped fill keeps only the clip rect");
         assert!(green > 0 && red == 0, "updated clipped fill rendered green");
+    }
+
+    #[test]
+    fn a_shadow_on_baked_chrome_darkens_a_panel_and_keeps_it_opaque() {
+        let panel = |shadow: bool| {
+            let mut scene = Scene::new();
+            scene.fill_rect(Rect::new(0.0, 0.0, 200.0, 100.0), C(0xff808080), C(0xff808080), true);
+            if shadow {
+                scene.shadow_round(Rect::new(80.0, 30.0, 40.0, 40.0), 8.0, 12.0, C(0x80000000));
+            }
+            let baked = BakedChrome::bake(&scene, 1.0, (0.0, 0.0, 200.0, 100.0)).expect("baked chrome");
+            baked.images().iter().flat_map(|(i, _)| i.px.iter().copied()).collect::<Vec<u32>>()
+        };
+        let (plain, shaded) = (panel(false), panel(true));
+        assert!(plain.iter().zip(&shaded).all(|(a, b)| a >> 24 == b >> 24), "the graph shows through the shadow");
+        assert!(plain.iter().zip(&shaded).any(|(a, b)| (b & 255) + 32 < a & 255), "no shadow");
+        let mut scene = Scene::new();
+        scene.fill_rect(Rect::new(0.0, 0.0, 10.0, 10.0), C(0xff808080), C(0xff808080), true);
+        scene.shadow_round(Rect::new(80.0, 30.0, 40.0, 40.0), 8.0, 12.0, C(0x80000000));
+        let baked = BakedChrome::bake(&scene, 1.0, (0.0, 0.0, 200.0, 100.0)).expect("baked chrome");
+        assert!(baked.images().iter().any(|(i, _)| i.px.iter().any(|p| p >> 24 > 32 && p & 0xffffff == 0)), "no shadow over the graph");
     }
 
     #[test]

@@ -160,3 +160,110 @@ fn a_restored_session_starts_as_a_fresh_one() {
     let bits = |x: Vec<f32>| x.into_iter().map(f32::to_bits).collect::<Vec<u32>>();
     assert_eq!(bits(click(&mut restored)), bits(click(&mut fresh)), "the restored first blocks differ from a fresh instance");
 }
+
+fn settle(plugin: &OpenEQ) {
+    while !plugin.kernel_designs_settled() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// How far a click rendered now is from the same click once every kernel is designed.
+fn distance_from_the_curve(plugin: &mut OpenEQ) -> f32 {
+    let first = click(plugin);
+    settle(plugin);
+    plugin.reset();
+    let settled = click(plugin);
+    first.iter().zip(&settled).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max)
+}
+
+/// Render Quality equal to playback's (2), and the default, which follows playback (0): going offline
+/// changes no quality. The test hook holds the kernel of `prepare` until just before that, as a
+/// loaded machine would.
+#[test]
+fn an_offline_pass_waits_for_a_kernel_still_in_design() {
+    for render_quality in [2.0, 0.0] {
+        let mut plugin = OpenEQ::default();
+        plugin.set_param("processingMode", 1.0);
+        plugin.set_param("renderQuality", render_quality);
+        plugin.set_param("b0_gain", 18.0);
+        plugin.hold_kernel_designs(true);
+        plugin.prepare(48000.0, 512, 2);
+        plugin.reset();
+        click(&mut plugin);
+        assert!(!plugin.kernel_designs_settled(), "the hook did not hold the design");
+        plugin.hold_kernel_designs(false);
+        plugin.set_offline(true);
+        plugin.reset();
+        let off = distance_from_the_curve(&mut plugin);
+        assert!(off < 1e-4, "Render Quality {render_quality}: starts {off} away from the EQ's curve");
+    }
+}
+
+/// The other order of calls: offline first, then `prepare`, then the first block at once.
+#[test]
+fn an_offline_pass_right_after_prepare_waits_too() {
+    let mut plugin = OpenEQ::default();
+    plugin.set_param("processingMode", 1.0);
+    plugin.set_param("b0_gain", 18.0);
+    plugin.hold_kernel_designs(true);
+    plugin.set_offline(true);
+    plugin.prepare(48000.0, 512, 2);
+    plugin.reset();
+    plugin.hold_kernel_designs(false);
+    let off = distance_from_the_curve(&mut plugin);
+    assert!(off < 1e-4, "starts {off} away from the EQ's curve");
+}
+
+/// No test hook: a new instance, prepared for an offline pass and run at once, as a host bounces.
+#[test]
+fn a_new_instance_rendered_at_once_starts_with_the_curve() {
+    for offline_first in [true, false] {
+        let mut plugin = OpenEQ::default();
+        plugin.set_param("processingMode", 1.0);
+        plugin.set_param("b0_gain", 18.0);
+        if offline_first {
+            plugin.set_offline(true);
+        }
+        plugin.prepare(48000.0, 512, 2);
+        if !offline_first {
+            plugin.set_offline(true);
+        }
+        plugin.reset();
+        let off = distance_from_the_curve(&mut plugin);
+        assert!(off < 1e-4, "offline before prepare {offline_first}: starts {off} away from the EQ's curve");
+    }
+}
+
+/// The EQ is set after `prepare` (a session restored, a knob moved while stopped), then the host
+/// renders offline: the first block asks for the kernel itself.
+#[test]
+fn a_setting_made_before_the_offline_pass_is_heard_from_its_start() {
+    for render_quality in [0.0, 2.0, 3.0] {
+        let mut plugin = OpenEQ::default();
+        plugin.set_param("processingMode", 1.0);
+        plugin.set_param("renderQuality", render_quality);
+        plugin.prepare(48000.0, 512, 2);
+        settle(&plugin);
+        plugin.set_param("b0_gain", 18.0);
+        plugin.set_offline(true);
+        plugin.reset();
+        let off = distance_from_the_curve(&mut plugin);
+        assert!(off < 1e-4, "Render Quality {render_quality}: starts {off} away from the EQ's curve");
+    }
+}
+
+/// Each block asks for a new kernel, which takes longer to design than the block to run: were the
+/// block to wait, every kernel would be done when it returns.
+#[test]
+fn a_realtime_block_never_waits_for_a_kernel() {
+    let mut plugin = OpenEQ::default();
+    plugin.set_param("processingMode", 1.0);
+    plugin.prepare(48000.0, 64, 2);
+    let mut ran_ahead = false;
+    for block in 0..200 {
+        plugin.set_param("b0_gain", 1.0 + (block % 10) as f32);
+        run(&mut plugin, &mut stereo(64, 0.1), 64);
+        ran_ahead |= !plugin.kernel_designs_settled();
+    }
+    assert!(ran_ahead, "every block waited for its kernel");
+}

@@ -7,6 +7,7 @@ pub mod eq_band;
 pub mod fft;
 pub mod halfband;
 pub mod filter_design;
+pub mod harmonics;
 pub mod linear_phase;
 pub mod resonance;
 pub mod response_model;

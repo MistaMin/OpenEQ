@@ -5,10 +5,11 @@
 
 use super::fmt;
 use super::gfx::{self, Align, R};
+use super::panels::{harmonics_on, HARM};
 use super::theme::{self, alpha, brighter, mul_alpha};
 use crate::dsp::response_model::{self as rm, FilterType, GraphSnapshot, StereoMode};
 use crate::engine::{read_bands, BandState};
-use crate::params::{band as bk, bp, g, NUM_BANDS};
+use crate::params::{band as bk, bp, g, hp, NUM_BANDS};
 use crate::settings;
 use openplugin::core::editor::Modifiers;
 use openplugin::dri::goodlookindri::color::Color as C;
@@ -710,6 +711,12 @@ impl Graph {
             }
             if settings::show_band_numbers() {
                 gfx::text(s, gfx::circle_r(cx, cy, radius), &(i + 1).to_string(), if selected { 10.5 } else { 9.5 }, if audible { alpha(C(0xff0b0f11), 0.95) } else { mul_alpha(col, 1.6) }, Align::Centre);
+            }
+            if harmonics_on(|k| ctx.v(k), hp(i, 0)) {
+                // At the node's upper left: the stereo badge has the upper right, the split nodes above and below.
+                let d = (radius + 3.0) * std::f32::consts::FRAC_1_SQRT_2;
+                gfx::ellipse(s, gfx::circle_r(cx - d, cy - d, 4.0), C(0xff0b0f11));
+                gfx::ellipse(s, gfx::circle_r(cx - d, cy - d, 2.75), if audible { HARM } else { alpha(HARM, 0.45) });
             }
             let badge = Self::badge(b.stereo_mode);
             if !badge.is_empty() {

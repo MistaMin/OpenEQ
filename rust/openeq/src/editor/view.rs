@@ -6,7 +6,7 @@ use super::theme::{self, alpha, brighter};
 use super::widgets::{Hit, Kind, Meter, Region, Ui};
 use super::{graph, panels, spectrum, OpenEqEditor};
 use crate::engine::build_idle_graph;
-use crate::params::g;
+use crate::params::{g, hp_out};
 use crate::registry;
 use openplugin::dri::goodlookindri::color::Color as C;
 use openplugin::dri::goodlookindri::scene::{Point, Scene};
@@ -447,8 +447,9 @@ impl OpenEqEditor {
             || (v(g::STEREO_WIDTH) - 100.0).abs() > 0.1
             || v(g::OUTPUT_PAN).abs() > 0.1
             || v(g::SIDE_GAIN).abs() > 0.1
-            || v(g::DRIVE) > 0.001;
-        bar_key(s, ui, foot, "I/O", self.io_open || custom, p.accent_primary, None, false, B_IO, "Master I/O: trim, output, auto gain, scale, width, pan, side and drive. Lit while any of them is in use. Key: I");
+            || v(g::DRIVE) > 0.001
+            || panels::harmonics_on(v, hp_out(0));
+        bar_key(s, ui, foot, "I/O", self.io_open || custom, p.accent_primary, None, false, B_IO, "Master I/O: trim, output, auto gain, scale, width, pan, side, drive and harmonics. Lit while any of them is in use. Key: I");
     }
 
     fn paint_meters(&self, s: &mut Scene, l: &Layout) {
@@ -658,9 +659,9 @@ fn paint_engine_popover(s: &mut Scene, ui: &mut Ui, r: R) {
     ui.compact_knob(s, knob, g::WINDOW_PARAMETER, "TIGHTNESS", Kind::Attenuation, acc, true, "Window tightness of the linear-phase FIR, 0 to 100%");
 }
 
-/// Knobs of a popover card in equal cells, centred as a group.
+/// Knobs of a popover card in equal cells, a third of the card or less, centred as a group.
 fn card_knobs(s: &mut Scene, ui: &mut Ui, card: R, knobs: &[(usize, &str, Kind, C, &str)]) {
-    let cw = (card.2 - 20.0) / 3.0;
+    let cw = (card.2 - 20.0) / knobs.len().max(3) as f32;
     let x0 = card.0 + 10.0 + (card.2 - 20.0 - cw * knobs.len() as f32) * 0.5;
     for (i, &(param, label, kind, accent, tip)) in knobs.iter().enumerate() {
         ui.compact_knob(s, (x0 + cw * i as f32, card.1 + 30.0, cw, card.3 - 34.0), param, label, kind, accent, true, tip);
@@ -670,7 +671,7 @@ fn card_knobs(s: &mut Scene, ui: &mut Ui, card: R, knobs: &[(usize, &str, Kind, 
 fn paint_io_popover(s: &mut Scene, ui: &mut Ui, r: R) {
     let mut b = popover(s, ui, r, "MASTER I/O", B_IO);
     let out = ui.p.output;
-    let (width, drive) = (C(0xffa78bfa), C(0xfff59e0b));
+    let (width, colour) = (C(0xffa78bfa), panels::HARM);
     let h = (b.3 - 12.0) / 3.0;
     let c = take_top(&mut b, h);
     ui.card(s, c, "LEVEL", out, "");
@@ -689,8 +690,11 @@ fn paint_io_popover(s: &mut Scene, ui: &mut Ui, r: R) {
         (g::SIDE_GAIN, "SIDE", Kind::SideDb, C(0xffec4899), "Side level"),
     ]);
     take_top(&mut b, 6.0);
-    ui.card(s, b, "COLOUR", drive, if b.2 >= 240.0 { "2x odd harmonic colour" } else { "" });
-    card_knobs(s, ui, b, &[(g::DRIVE, "DRIVE", Kind::Attenuation, drive, "Drive: an odd tanh colour at 2x. Zero is a bypass.")]);
+    ui.card(s, b, "COLOUR", colour, "drive, then harmonics");
+    let tips = panels::HARMONICS.map(|n| format!("{} harmonic of the main output, after Drive. Any amount adds latency.", n.to_lowercase()));
+    let harmonic = |k: usize| (hp_out(k), panels::HARMONICS[k], Kind::Level, colour, tips[k].as_str());
+    let drive = (g::DRIVE, "DRIVE", Kind::Attenuation, colour, "Drive: an odd tanh colour at 16x. Zero is a bypass.");
+    card_knobs(s, ui, b, &[drive, harmonic(0), harmonic(1), harmonic(2), harmonic(3)]);
 }
 
 pub const KEY_MIN: i32 = 16;
@@ -803,7 +807,7 @@ mod tests {
     #[test]
     fn text_is_whole_apart_and_readable() {
         use crate::editor::{DynView, Tab};
-        use crate::params::{band as bk, bp};
+        use crate::params::{band as bk, bp, hp, NUM_HARMONICS};
         use goodlookindri_shell::text;
         use openplugin::core::{Editor, EditorHost};
         use openplugin::prelude::Plugin;
@@ -820,6 +824,11 @@ mod tests {
             plugin.set_param_index(bp(i, bk::FREQ), freq);
             plugin.set_param_index(bp(i, bk::GAIN), gain);
         }
+        // The longest readouts, and every sign that harmonics are on.
+        for k in 0..NUM_HARMONICS {
+            plugin.set_param_index(hp(0, k), 100.0);
+            plugin.set_param_index(hp_out(k), 100.0);
+        }
         for block in 0..40 {
             let mut l: Vec<f32> = (0..512)
                 .map(|i| {
@@ -831,13 +840,15 @@ mod tests {
             let mut io: [&mut [f32]; 2] = [&mut l, &mut r];
             plugin.process(&mut io, 512);
         }
-        let pages: [(&str, Page); 10] = [
+        let pages: [(&str, Page); 12] = [
             ("EQ", |_| {}),
             ("DYN", |e| (e.tab, e.dyn_view) = (Tab::Dyn, DynView::Main)),
             ("DETECTOR", |e| (e.tab, e.dyn_view) = (Tab::Dyn, DynView::Detector)),
             ("SPLIT", |e| e.tab = Tab::Split),
             ("SPEC", |e| e.tab = Tab::Spec),
             ("LIST", |e| e.tab = Tab::List),
+            ("HARMONICS", |e| e.tab = Tab::Harm),
+            ("HARMONICS CLOSED", |e| (e.tab, e.inspector_open) = (Tab::Harm, false)),
             ("ENGINE", |e| e.engine_open = true),
             ("I/O", |e| e.io_open = true),
             ("SETTINGS", |e| e.settings_open = true),

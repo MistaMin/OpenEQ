@@ -281,6 +281,11 @@ pub fn clamp_frequency(frequency: f32, sample_rate: f64) -> f32 {
     frequency.clamp(lower, upper)
 }
 
+/// The Q a band of type `t` works with when its control says `q`.
+pub fn effective_q(t: FilterType, q: f32) -> f32 {
+    let traits = type_traits(t);
+    clamp_q(if traits.fixed_q > 0.0 { traits.fixed_q } else { q * traits.q_scale })
+}
 pub fn clamp_q(q: f32) -> f32 {
     if q.is_nan() {
         return 0.025;
@@ -655,11 +660,11 @@ fn design_band_impl(ty: FilterType, frequency: f32, gain_db: f32, q: f32, slope_
         } else if traits.gain_limit < 0 {
             gain = gain.min(0.0);
         }
-        let q_used = if traits.fixed_q > 0.0 { traits.fixed_q } else { q * traits.q_scale };
+        let q_used = effective_q(ty, q);
         let mut shape = design_band_impl(traits.base, frequency, gain, q_used, slope_db, sr, fl);
         shape.ty = ty;
         shape.gain_db = gain;
-        shape.q = clamp_q(q_used);
+        shape.q = q_used;
         if traits.mirror {
             for r in &mut shape.raw[..shape.stage_count] {
                 r[1] = -r[1];

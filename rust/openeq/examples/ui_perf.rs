@@ -11,7 +11,7 @@
 //! `--2x` (or `--scale <f>`) paints at that scale. `--all-pages` (or `--views <ids>`, comma
 //! separated) times each page of the editor instead, at 1500×860 with 30 Hz live noise, and prints
 //! its median and worst frame and `dirty_pct`: the mean share of the window that `damage()` asked
-//! to repaint. Page ids: eq, dyn-main, dyn-detector, split, reso, list, engine, io, settings,
+//! to repaint. Page ids: eq, dyn-main, dyn-detector, split, reso, list, harm, engine, io, settings,
 //! water, spectro, spec3d.
 //!
 //! Both read the saved settings, as the app does. `OPENEQ_STORAGE=<empty folder>` gives the
@@ -25,7 +25,7 @@ use openplugin::core::{Editor, EditorHost, Plugin};
 use std::hint::black_box;
 use std::time::Instant;
 
-const PAGES: [&str; 12] = ["eq", "dyn-main", "dyn-detector", "split", "reso", "list", "engine", "io", "settings", "water", "spectro", "spec3d"];
+const PAGES: [&str; 13] = ["eq", "dyn-main", "dyn-detector", "split", "reso", "list", "harm", "engine", "io", "settings", "water", "spectro", "spec3d"];
 /// The scale of the navigation frames: they only place the controls, which do not depend on it.
 const QUICK: f32 = 0.25;
 /// Ticks of 30 Hz audio before a page is timed. The analyzer runs at least every second tick, so
@@ -136,6 +136,7 @@ fn goto(ed: &mut dyn Editor, page: &str) {
         "split" => key(ed, '3'),
         "reso" => key(ed, '4'),
         "list" => key(ed, '5'),
+        "harm" => key(ed, '6'),
         "engine" => key(ed, 'e'),
         "io" => key(ed, 'i'),
         "settings" => tap(ed, "Global settings"),

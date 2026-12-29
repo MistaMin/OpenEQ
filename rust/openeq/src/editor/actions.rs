@@ -797,10 +797,7 @@ impl OpenEqEditor {
                 self.own_host.request_resize(&range, (super::BASE_W * s) as u32, (super::BASE_H * s) as u32);
                 self.full = false;
             }
-            i if (B_TAB0..B_TAB0 + 5).contains(&i) => {
-                let t = [Tab::Eq, Tab::Dyn, Tab::Split, Tab::Spec, Tab::List][(i - B_TAB0) as usize];
-                self.set_tab(t);
-            }
+            i if (B_TAB0..B_TAB0 + panels::TABS.len() as i32).contains(&i) => self.set_tab(panels::TABS[(i - B_TAB0) as usize]),
             i if (B_DYN_VIEW0..B_DYN_VIEW0 + 2).contains(&i) => self.dyn_view = [DynView::Main, DynView::Detector][(i - B_DYN_VIEW0) as usize],
             i if (B_FAVOURITE0..B_FAVOURITE0 + 64).contains(&i) => {
                 let t = i - B_FAVOURITE0;
@@ -1240,7 +1237,7 @@ impl OpenEqEditor {
                 self.inspector_moved = if self.inspector_moved.is_some() { None } else { Some((self.layout().graph_bounds.0 + 12.0, 80.0)) };
             }
             Key::Char('r') => self.inspector_moved = None,
-            Key::Char(c @ '1'..='5') => self.set_tab([Tab::Eq, Tab::Dyn, Tab::Split, Tab::Spec, Tab::List][(c as u8 - b'1') as usize]),
+            Key::Char(c @ '1'..='6') => self.set_tab(panels::TABS[(c as u8 - b'1') as usize]),
             Key::Char('e') => self.toggle_popover(true),
             Key::Char('i') => self.toggle_popover(false),
             Key::Char('k') => self.keys_visible = !self.keys_visible,
@@ -1320,6 +1317,7 @@ impl OpenEqEditor {
 mod tests {
     use super::super::{gfx::R, view::BAR_H};
     use super::*;
+    use crate::params::{hp, NUM_HARMONICS};
     use openplugin::core::editor::EditorHost;
     use openplugin::core::Editor;
     use openplugin::dri::goodlookindri::scene::Scene;
@@ -1403,11 +1401,75 @@ mod tests {
         let mut ed = editor(1100.0);
         ed.on_key(Key::Char('5'));
         assert_eq!(ed.current_tab(), Tab::List);
+        ed.on_key(Key::Char('6'));
+        assert_eq!(ed.current_tab(), Tab::Harm);
         ed.on_key(Key::Char('2'));
         assert_eq!(ed.current_tab(), Tab::Dyn);
         assert!(ed.layout().keys.is_none());
         ed.on_key(Key::Char('k'));
         assert!(ed.is_keys_visible() && ed.layout().keys.is_some());
+    }
+
+    /// Every harmonic amount, of each band and of the main output, has its own knob: a drag, the wheel
+    /// and a double-click move that amount alone, in whole percent.
+    #[test]
+    fn every_harmonic_amount_has_a_working_knob() {
+        let mut ed = editor(1100.0);
+        for b in 0..=NUM_BANDS {
+            // Past the last band sits the main output, in the I/O popover.
+            if b < NUM_BANDS {
+                ed.values[bp(b, bk::ACTIVE)] = 1.0;
+                ed.select_band(b);
+                ed.set_tab(Tab::Harm);
+            } else {
+                ed.toggle_popover(false);
+            }
+            ed.paint(&mut Scene::new());
+            for k in 0..NUM_HARMONICS {
+                let param = hp(b, k);
+                let name = PARAMS[param].name;
+                let r = ed.regions.iter().find(|r| r.enabled && matches!(r.hit, Hit::Knob { param: p, .. } if p == param)).unwrap_or_else(|| panic!("no knob for {name}")).rect;
+                let (x, y) = (r.0 + r.2 * 0.5, r.1 + r.3 * 0.5);
+                let was = ed.values.clone();
+                ed.on_mouse_down(x, y, 1, false);
+                ed.on_mouse_move(x, y - 90.7);
+                ed.on_mouse_up(x, y - 90.7);
+                let dragged = ed.v(param);
+                assert!(dragged > 0.0 && dragged.fract() == 0.0, "{name}: a drag gave {dragged}");
+                ed.on_wheel(x, y, 0.1);
+                let wheeled = ed.v(param);
+                assert!(wheeled > dragged && wheeled.fract() == 0.0, "{name}: the wheel gave {wheeled} from {dragged}");
+                let moved: Vec<usize> = (0..was.len()).filter(|&i| ed.values[i] != was[i]).collect();
+                assert_eq!(moved, [param], "{name}");
+                ed.on_mouse_down(x, y, 2, false);
+                ed.on_mouse_up(x, y);
+                assert_eq!(ed.values, was, "{name}: a double-click resets");
+            }
+        }
+    }
+
+    /// The tab, the graph and the band's card each show one more amber mark while the band has harmonics.
+    #[test]
+    fn harmonics_are_marked_on_the_tab_the_graph_and_the_list() {
+        use super::super::panels::HARM;
+        use openplugin::dri::goodlookindri::scene::Cmd;
+        let mut plugin = crate::OpenEQ::default();
+        let mut marks = |amount: f32| {
+            plugin.set_param_index(hp(0, 3), amount);
+            let mut ed = editor(1100.0);
+            ed.bind(plugin.editor_state());
+            ed.set_tab(Tab::List);
+            for _ in 0..5 {
+                ed.tick(1.0 / 30.0);
+            }
+            let mut s = Scene::new();
+            ed.paint(&mut s);
+            let dots = s.cmds.iter().filter(|c| matches!(c, Cmd::FillEllipse { top, .. } if *top == HARM)).count();
+            let tags = s.cmds.iter().filter(|c| matches!(c, Cmd::Text { text, size, .. } if text == "H" && *size == 8.5)).count();
+            (dots, tags)
+        };
+        assert_eq!(marks(0.0), (0, 0));
+        assert_eq!(marks(1.0), (2, 1));
     }
 
     #[test]

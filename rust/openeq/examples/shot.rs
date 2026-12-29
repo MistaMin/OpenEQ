@@ -25,8 +25,8 @@ fn main() {
     let mut p = OpenEQ::default();
     p.prepare(48000.0, 512, 2);
     // Two bands so the graph and the list have something on them.
-    use openeq::params::{band as bk, bp, g};
-    for (i, v) in [(bp(0, bk::GAIN), 3.0), (bp(0, bk::FREQ), 1000.0), (bp(0, bk::SPLIT_ON), 1.0), (bp(1, bk::TYPE), 3.0), (bp(1, bk::FREQ), 60.0), (bp(2, bk::FREQ), 6000.0), (bp(2, bk::GAIN), -4.0), (bp(2, bk::DYN_ON), 1.0), (bp(2, bk::DYN_ABOVE_ON), 1.0), (g::SPECTRAL_AMOUNT, 0.5)] {
+    use openeq::params::{band as bk, bp, g, hp, hp_out};
+    for (i, v) in [(bp(0, bk::GAIN), 3.0), (bp(0, bk::FREQ), 1000.0), (bp(0, bk::SPLIT_ON), 1.0), (bp(1, bk::TYPE), 3.0), (bp(1, bk::FREQ), 60.0), (bp(2, bk::FREQ), 6000.0), (bp(2, bk::GAIN), -4.0), (bp(2, bk::DYN_ON), 1.0), (bp(2, bk::DYN_ABOVE_ON), 1.0), (g::SPECTRAL_AMOUNT, 0.5), (hp(0, 0), 35.0), (hp_out(1), 20.0)] {
         p.set_param_index(i, v);
     }
     let mut seed = 1u32;
@@ -50,6 +50,11 @@ fn main() {
         ed.key_down(Key::Char(*k), Modifiers::NONE);
         save(ed.as_mut(), &dir, &format!("0{}_tab{}", i + 2, k));
     }
+    ed.key_down(Key::Char('6'), Modifiers::NONE);
+    save(ed.as_mut(), &dir, "04b_tab6");
+    ed.key_down(Key::Char('i'), Modifiers::NONE);
+    save(ed.as_mut(), &dir, "04c_io");
+    ed.key_down(Key::Char('i'), Modifiers::NONE);
     ed.key_down(Key::Char('1'), Modifiers::NONE);
     // The band menu: right-click the first band's node is not known here, so open the preset menu
     // (top bar centre) and the FFT menu (HUD) by their buttons.

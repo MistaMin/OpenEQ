@@ -3,17 +3,19 @@
 
 use crate::dsp::dynamics::{gain_to_db, DynamicsEngine, Inputs, Mix, Settings as DynSettings};
 use crate::dsp::eq_band::{ChainIo, EqBand, Link};
+use crate::dsp::harmonics::{self, Harmonics, Range, Settings as HarmonicSettings};
 use crate::dsp::linear_phase::{CurveRequest, LinearPhaseEngine, Target, kernel_length_for_order};
 use crate::dsp::resonance::{Focus, ResonanceEngine, Settings as ResSettings, MAX_FOCUS};
 use crate::dsp::response_model::{self as rm, DesignedBand, FilterType, GraphSnapshot, StereoMode, GRAPH_BAND_COUNT};
 use crate::dsp::smooth::Smoothed;
 use crate::dsp::split::{Settings as SplitSettings, SplitSeparator};
 use crate::dsp::saturator::Saturator;
-use crate::params::{band as bk, bp, g, NUM_BANDS};
+use crate::params::{band as bk, bp, g, hp, hp_out, NUM_BANDS};
 use crate::shared::Shared;
 use crate::dsp::halfband::Halfband;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const FREQUENCY_RAMP: f64 = 0.025;
 const GAIN_RAMP: f64 = 0.025;
@@ -68,6 +70,8 @@ pub struct BandState {
     pub split_trans_db: f32,
     pub split_tail_db: f32,
     pub phase: f32,
+    /// 0..1, 2nd to 5th.
+    pub harmonics: [f32; 4],
 }
 
 /// Params::slopeIndexToDb.
@@ -143,6 +147,22 @@ pub fn read_bands(v: &[f32], dest: &mut [BandState; NUM_BANDS]) {
         b.dyn_rel_freq = p(bk::DYN_REL_FREQ);
         b.dyn_rel_q = p(bk::DYN_REL_Q);
         b.dyn_rel_source = (p(bk::DYN_REL_SRC) as i32).clamp(0, 5);
+        b.harmonics = std::array::from_fn(|k| v[hp(i, k)] / 100.0);
+    }
+}
+
+fn output_harmonics(v: &[f32]) -> [f32; 4] {
+    std::array::from_fn(|k| v[hp_out(k)] / 100.0)
+}
+
+/// The range a band's harmonics come from.
+fn harmonic_range(ty: FilterType) -> Range {
+    use FilterType as F;
+    match rm::shape_of(ty) {
+        F::LowShelf | F::GLowShelf | F::HighCut | F::BrickwallHighCut => Range::Below,
+        F::HighShelf | F::GHighShelf | F::LowCut | F::BrickwallLowCut => Range::Above,
+        F::TiltShelf | F::FlatTilt => Range::Whole,
+        _ => Range::Around,
     }
 }
 
@@ -295,6 +315,8 @@ struct LatencyConfig {
     drive: bool,
     spectral: bool,
     split: bool,
+    band_harmonics: bool,
+    output_harmonics: bool,
 }
 
 impl LatencyConfig {
@@ -306,6 +328,8 @@ impl LatencyConfig {
             && self.drive == o.drive
             && self.spectral == o.spectral
             && self.split == o.split
+            && self.band_harmonics == o.band_harmonics
+            && self.output_harmonics == o.output_harmonics
     }
 }
 
@@ -353,6 +377,9 @@ pub struct Engine {
     tail_was_dry: [bool; NUM_BANDS],
     split_flags: [bool; NUM_BANDS],
     any_split_bands: bool,
+    any_band_harmonics: bool,
+    /// Seconds the filters of the bands' harmonics ring.
+    band_harmonics_ring: f64,
     split_engaged: bool,
     split_delay_samples: usize,
     latched: LatencyConfig,
@@ -376,6 +403,8 @@ pub struct Engine {
 
     linear_phase: LinearPhaseEngine,
     saturator: Saturator,
+    band_harmonics: Harmonics,
+    output_harmonics: Harmonics,
     spectral: ResonanceEngine,
     auto_gain_designs: Vec<DesignedBand>,
     /// Auto gain's compensation, with the audible bands' design inputs and the rate it is from.
@@ -457,6 +486,8 @@ impl Engine {
             tail_was_dry: [true; NUM_BANDS],
             split_flags: [false; NUM_BANDS],
             any_split_bands: false,
+            any_band_harmonics: false,
+            band_harmonics_ring: 0.0,
             split_engaged: false,
             split_delay_samples: 0,
             latched: LatencyConfig::default(),
@@ -477,6 +508,8 @@ impl Engine {
             mono_scratch: Vec::new(),
             linear_phase: LinearPhaseEngine::new(),
             saturator: Saturator::default(),
+            band_harmonics: Harmonics::default(),
+            output_harmonics: Harmonics::default(),
             spectral,
             auto_gain_designs: vec![DesignedBand::default(); NUM_BANDS],
             auto_gain: None,
@@ -555,10 +588,21 @@ impl Engine {
         self.apply_band_targets(&params, None, true);
         self.linear_phase.prepare(sr);
         self.saturator.prepare(sr, 2 * MAX_CHUNK);
+        self.band_harmonics.prepare(sr, NUM_BANDS, true);
+        self.output_harmonics.prepare(sr, 1, false);
         self.spectral.prepare(sr);
         self.split_separator.prepare(sr);
         self.reset_split_engine();
-        self.latched = LatencyConfig { mode: values[g::PROCESSING_MODE] as i32, lp_order: linear_phase_quality_to_fft_order(self.effective_lp_quality(values)), ..Default::default() };
+        // The first block latches this; the host reads latency and tail before it.
+        let wanted = self.read_latency_config(&params, solo, values);
+        self.reported_latency_base = self.host_latency(&wanted);
+        self.latched = LatencyConfig {
+            mode: values[g::PROCESSING_MODE] as i32,
+            lp_order: linear_phase_quality_to_fft_order(self.effective_lp_quality(values)),
+            band_harmonics: wanted.band_harmonics,
+            output_harmonics: wanted.output_harmonics,
+            ..Default::default()
+        };
         self.latency_primed = false;
         self.kernel_wait_samples = 0;
         self.latency_switch_pending = false;
@@ -593,6 +637,8 @@ impl Engine {
         self.detector_monitor.reset_state();
         self.linear_phase.reset();
         self.spectral.reset();
+        self.band_harmonics.reset();
+        self.output_harmonics.reset();
         self.reset_split_engine();
         for f in [&mut self.oversampler_up, &mut self.oversampler_down, &mut self.sidechain_up] {
             for x in f.iter_mut().flatten() {
@@ -617,7 +663,7 @@ impl Engine {
         let mut params = [BandState::default(); NUM_BANDS];
         read_bands(values, &mut params);
         let solo = any_solo(&params);
-        self.update_split_flags(&params);
+        self.update_band_flags(&params);
         let wanted = self.read_latency_config(&params, solo, values);
         self.latch_latency_config(wanted);
         // Not primed: the next block latches the configuration again, so a reset in between (the LV2
@@ -632,12 +678,7 @@ impl Engine {
         if self.latched.mode != 0 {
             latency += self.linear_phase.latency_samples();
         }
-        if self.latched.drive {
-            latency += self.saturator.latency_samples();
-        }
-        if self.latched.spectral {
-            latency += self.spectral.latency_samples();
-        }
+        latency += self.stage_latency(&self.latched);
         self.reported_latency = latency;
         self.latency_mute_remaining = latency as i64;
         self.reported_latency_base = if self.oversampling { self.oversampler_latency + latency.div_ceil(2) } else { latency };
@@ -727,13 +768,18 @@ impl Engine {
         self.bypass_wet.set_target(if v[g::BYPASS] > 0.5 { 0.0 } else { 1.0 });
     }
 
-    fn update_split_flags(&mut self, params: &[BandState; NUM_BANDS]) {
+    fn update_band_flags(&mut self, params: &[BandState; NUM_BANDS]) {
         let mut any = false;
         for i in 0..NUM_BANDS {
             self.split_flags[i] = params[i].split_on && params[i].active;
             any |= self.split_flags[i];
         }
         self.any_split_bands = any;
+        // Not the audible ones: a solo must not change the latency.
+        let sounding = || params.iter().filter(|b| b.active && harmonics::any(&b.harmonics));
+        self.any_band_harmonics = sounding().next().is_some();
+        let ring = |b: &BandState| harmonic_range(b.ty).tail(b.frequency, rm::effective_q(b.ty, b.q));
+        self.band_harmonics_ring = sounding().map(ring).fold(0.0, f64::max);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -753,7 +799,7 @@ impl Engine {
     }
 
     fn apply_band_targets(&mut self, params: &[BandState; NUM_BANDS], offset: Option<&[f32; NUM_BANDS]>, use_targets: bool) {
-        self.update_split_flags(params);
+        self.update_band_flags(params);
         let sr = self.current_sample_rate;
         for i in 0..NUM_BANDS {
             let b = params[i];
@@ -809,6 +855,8 @@ impl Engine {
             drive: v[g::DRIVE] > 1.0e-4,
             spectral: v[g::SPECTRAL_AMOUNT] > 1.0e-4,
             split: (self.any_split_bands || self.shared.other_slot_split.load(Ordering::Relaxed)) && mode == 0,
+            band_harmonics: self.any_band_harmonics,
+            output_harmonics: harmonics::any(&output_harmonics(v)),
         }
     }
 
@@ -818,13 +866,35 @@ impl Engine {
         if c.mode != 0 && c.mode != 4 {
             latency += kernel_length_for_order(c.lp_order) / 2;
         }
-        if c.drive {
-            latency += self.saturator.latency_samples();
-        }
+        latency + self.stage_latency(c)
+    }
+
+    /// `latency_of` at the host's rate.
+    fn host_latency(&self, c: &LatencyConfig) -> usize {
+        let latency = self.latency_of(c);
+        if self.oversampling { self.oversampler_latency + latency.div_ceil(2) } else { latency }
+    }
+
+    /// The delay of the stages after the band chain that `c` turns on.
+    fn stage_latency(&self, c: &LatencyConfig) -> usize {
+        let mut latency = if c.drive { self.saturator.latency_samples() } else { 0 };
         if c.spectral {
             latency += self.spectral.latency_samples();
         }
-        latency
+        latency + (usize::from(c.band_harmonics) + usize::from(c.output_harmonics)) * Harmonics::LATENCY
+    }
+
+    /// Samples the output may still ring after its input and the latency.
+    pub fn tail_samples(&self) -> usize {
+        let mut seconds = 0.0;
+        if self.latched.band_harmonics {
+            seconds += self.band_harmonics_ring + Harmonics::dc_tail();
+        }
+        if self.latched.output_harmonics {
+            seconds += Harmonics::dc_tail();
+        }
+        let tail = (seconds * self.current_sample_rate).ceil() as usize;
+        if self.oversampling { tail.div_ceil(2) } else { tail }
     }
 
     fn latch_latency_config(&mut self, c: LatencyConfig) {
@@ -834,6 +904,12 @@ impl Engine {
         }
         if c.spectral && !self.latched.spectral {
             self.spectral.reset();
+        }
+        if c.band_harmonics && !self.latched.band_harmonics {
+            self.band_harmonics.reset();
+        }
+        if c.output_harmonics && !self.latched.output_harmonics {
+            self.output_harmonics.reset();
         }
         self.latched = c;
     }
@@ -931,6 +1007,8 @@ impl Engine {
                 b.reset_state();
             }
             self.audition_band.reset_state();
+            self.band_harmonics.reset();
+            self.output_harmonics.reset();
             self.shared.nonfinite_recoveries.fetch_add(1, Ordering::Relaxed);
         }
         self.update_meters(io, frames, late_input_meters);
@@ -1034,7 +1112,7 @@ impl Engine {
             for b in self.bands.iter_mut().chain(self.split_tail_bands.iter_mut()) {
                 b.set_ultra_precision(ultra);
             }
-            self.update_split_flags(&params);
+            self.update_band_flags(&params);
             self.targets_applied = false;
             self.bands_settled = false;
             self.graph_dirty = true;
@@ -1113,18 +1191,21 @@ impl Engine {
             self.curve_submit_pending = true;
         }
         self.submit_linear_phase_request(&params, solo, v);
+        // Offline there is time: the block waits for its kernel instead of running on the previous
+        // one. Not while the test hook holds the worker, where the wait could only time out.
+        if self.non_realtime && linear && !self.linear_phase.designs_held() {
+            let asked = Instant::now();
+            while !self.linear_phase.designs_settled() && asked.elapsed() < Duration::from_secs(1) {
+                std::thread::sleep(Duration::from_millis(1)); // rt-lint: allow(RT-4) offline only
+            }
+        }
 
         self.lookahead_samples = self.latched.lookahead;
         let mut latency = self.lookahead_samples + self.split_delay_samples;
         if linear {
             latency += self.linear_phase.latency_samples();
         }
-        if self.latched.drive {
-            latency += self.saturator.latency_samples();
-        }
-        if self.latched.spectral {
-            latency += self.spectral.latency_samples();
-        }
+        latency += self.stage_latency(&self.latched);
         if hold_silent {
             self.latency_fade_gain = 0.0;
             self.latency_mute_remaining = self.latency_mute_remaining.max(n as i64 + 1);
@@ -1137,11 +1218,10 @@ impl Engine {
         self.reported_latency = latency;
         // The host hears of a latency change in the block that asks for it, not after the 5 ms fade
         // (the JUCE build reports after the fade; the conformance kit needs the same block).
-        let host = self.latency_of(&wanted);
-        let base = if self.oversampling { self.oversampler_latency + host.div_ceil(2) } else { host };
+        let base = self.host_latency(&wanted);
+        self.shared.reported_latency.store(base as i32, Ordering::Relaxed);
         if base != self.reported_latency_base {
             self.reported_latency_base = base;
-            self.shared.reported_latency.store(base as i32, Ordering::Relaxed);
             if let Some(n) = &self.notifier {
                 n.latency_changed();
             }
@@ -1281,6 +1361,7 @@ impl Engine {
                 mixes[i] = SliceMix { start: w, end: w };
             }
             self.process_bands(v, buf, off, n, &mixes, linear, 0);
+            self.add_band_harmonics(buf, off, n, params, &mixes);
         } else {
             self.targets_applied = false;
             self.bands_settled = false;
@@ -1324,6 +1405,7 @@ impl Engine {
                     }
                 }
                 self.process_bands(v, buf, off + pos, count, &mixes, linear, pos);
+                self.add_band_harmonics(buf, off + pos, count, params, &mixes);
                 pos += count;
             }
         }
@@ -1476,6 +1558,26 @@ impl Engine {
         }
     }
 
+    /// Each band's harmonics, made from the signal after the whole EQ.
+    fn add_band_harmonics(&mut self, buf: &mut [&mut [f32]], off: usize, n: usize, params: &[BandState; NUM_BANDS], mixes: &[SliceMix; NUM_BANDS]) {
+        if !self.latched.band_harmonics {
+            return;
+        }
+        let settings: [HarmonicSettings; NUM_BANDS] = std::array::from_fn(|i| {
+            let (b, band, mix) = (&params[i], &self.bands[i], mixes[i].end);
+            let gains = match b.stereo_mode {
+                StereoMode::Stereo | StereoMode::MidSide if buf.len() > 1 => {
+                    let (wa, wb) = rm::pan_weights(b.pan);
+                    [mix * wa as f32, mix * wb as f32]
+                }
+                _ => [mix; 2],
+            };
+            HarmonicSettings { amounts: b.harmonics, range: harmonic_range(b.ty), frequency: band.frequency(), q: band.q(), mode: b.stereo_mode, gains }
+        });
+        let (a, b) = buf.split_at_mut(1);
+        self.band_harmonics.process(&mut a[0][off..off + n], b.first_mut().map(|r| &mut r[off..off + n]), &settings);
+    }
+
     fn apply_width_and_gain(&mut self, buf: &mut [&mut [f32]], off: usize, n: usize) {
         let chans = buf.len().min(2);
         let stereo = chans >= 2;
@@ -1566,6 +1668,11 @@ impl Engine {
                 chs[1] = &mut b[0][off..off + n];
             }
             self.saturator.process(&mut chs[..chans], self.held_drive);
+        }
+        if self.latched.output_harmonics {
+            let whole = HarmonicSettings { amounts: output_harmonics(v), range: Range::Whole, frequency: 1000.0, q: 1.0, mode: StereoMode::Stereo, gains: [1.0; 2] };
+            let (a, b) = buf.split_at_mut(1);
+            self.output_harmonics.process(&mut a[0][off..off + n], b.first_mut().map(|r| &mut r[off..off + n]), &[whole]);
         }
         self.shared.spectral_active.store(self.latched.spectral, Ordering::Relaxed);
         if self.latched.spectral {
@@ -2098,6 +2205,21 @@ mod tests {
                 }
                 assert_eq!((ip.map(f32::to_bits), is.map(f64::to_bits)), (wp.map(f32::to_bits), ws.map(f64::to_bits)), "trial {trial}, ftz {ftz}");
             }
+        }
+    }
+
+    #[test]
+    fn prepare_publishes_the_latency_of_the_engine_in_use() {
+        use openplugin::prelude::*;
+        for os in [0.0, 1.0] {
+            let mut plugin = crate::OpenEQ::default();
+            plugin.set_param_index(crate::params::hp(0, 0), 50.0);
+            plugin.set_param_index(crate::params::bp(0, crate::params::band::ACTIVE), 1.0);
+            plugin.set_param_index(crate::params::hp_out(0), 50.0);
+            plugin.set_param_index(g::OVERSAMPLE2X, os);
+            plugin.prepare(48000.0, 512, 2);
+            assert!(plugin.latency() > 0);
+            assert_eq!(plugin.engine.shared.reported_latency.load(Ordering::Relaxed) as usize, plugin.latency());
         }
     }
 
