@@ -585,6 +585,7 @@ impl Engine {
     }
 
     pub fn reset(&mut self) {
+        self.latency_primed = false; // the next block latches again, so split engages as it does after prepare
         for b in self.bands.iter_mut().chain(self.split_tail_bands.iter_mut()) {
             b.reset_state();
         }
@@ -2094,5 +2095,29 @@ mod tests {
                 assert_eq!((ip.map(f32::to_bits), is.map(f64::to_bits)), (wp.map(f32::to_bits), ws.map(f64::to_bits)), "trial {trial}, ftz {ftz}");
             }
         }
+    }
+
+    /// A host reset during playback with split on: the next block must latch again, so split is
+    /// engaged and the latency is what it was before the reset.
+    #[test]
+    fn a_reset_during_playback_keeps_split_engaged_at_the_same_latency() {
+        use openplugin::prelude::*;
+        let mut plugin = crate::OpenEQ::default();
+        plugin.set_param("processingMode", 0.0);
+        plugin.set_param("b0_splitOn", 1.0);
+        plugin.prepare(48000.0, 512, 2);
+        let block = |plugin: &mut crate::OpenEQ| {
+            let mut buffers = vec![vec![0.1f32; 512]; 2];
+            let mut io: Vec<&mut [f32]> = buffers.iter_mut().map(|c| c.as_mut_slice()).collect();
+            plugin.process(&mut io, 512);
+        };
+        for _ in 0..4 {
+            block(&mut plugin);
+        }
+        let before = (plugin.engine.split_engaged, plugin.engine.reported_latency, plugin.latency());
+        assert!(before.0 && before.2 > 0, "split is on before the reset: {before:?}");
+        plugin.reset();
+        block(&mut plugin);
+        assert_eq!((plugin.engine.split_engaged, plugin.engine.reported_latency, plugin.latency()), before, "after a reset during playback");
     }
 }
