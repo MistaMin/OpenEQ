@@ -656,6 +656,7 @@ fn stage_response(st: &NormalizedStage, f: f64, sr: f64) -> Complex64 {
 
 fn rotate(response: Complex64, rotation: f64) -> Complex64 {
     let magnitude = response.norm();
+    if magnitude < 1.0e-12 { return response; } // a tiny bin's power overflows f32 under a negative phase (NaN at zero)
     response.powf(rotation) * magnitude.max(1.0e-12).powf(1.0 - rotation)
 }
 
