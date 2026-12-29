@@ -293,6 +293,17 @@ fn h6_an_amount_going_from_0_to_1_percent_makes_no_jump_on_a_hot_signal() {
     }
 }
 
+/// The square of a tone has a mean of c2 a^2 / 2.
+#[test]
+fn h6_band_harmonics_add_no_dc() {
+    let mut sets = band(0, 0, 1000.0, 0.0, 1.0);
+    sets.push((hp(0, 0), 100.0));
+    let out = hear(&sets, 1000.0, 0.5, 1.0);
+    let mean = out[out.len() - WINDOW..].iter().map(|&v| v as f64).sum::<f64>() / WINDOW as f64;
+    println!("mean of the output with a band's 2nd at 100 %: {mean:.2e} (unblocked {:.4})", COEFFICIENTS[0] * 0.25 / 2.0);
+    assert!(mean.abs() < 1.0e-4, "DC of {mean}");
+}
+
 /// The 2nd harmonic of a band at 1 kHz follows the level the EQ gives the tone, in every mode.
 #[test]
 fn h7_harmonics_follow_the_equalised_signal_in_every_mode_with_split_and_dynamics() {
@@ -311,6 +322,26 @@ fn h7_harmonics_follow_the_equalised_signal_in_every_mode_with_split_and_dynamic
     }
     assert!((0..5).all(|m| (heard[m] - 0.2).abs() < 0.01), "the modes do not boost: {heard:?}");
     assert!(heard[5] > 0.22 && heard[6] < 0.16, "the split or the dynamics did not act: {heard:?}");
+}
+
+/// The linear-phase modes leave dynamic and all-pass bands out of the EQ, not out of the harmonics.
+#[test]
+fn h7_a_band_left_out_of_the_linear_phase_modes_still_adds_its_harmonics() {
+    let ty = |name: &str| FILTER_TYPES.iter().position(|n| *n == name).unwrap();
+    let dynamics = vec![(bp(0, bk::DYN_ON), 1.0), (bp(0, bk::DYN_ABOVE_ON), 1.0), (bp(0, bk::DYN_THRESH), 0.0)];
+    let a = 0.1;
+    println!("band left out        mode  tone dB  2nd harmonic dB, 1 kHz at -20 dBFS");
+    for (name, kind, extra) in [("dynamic bell +12 dB", ty("Bell"), dynamics), ("Allpass L", ty("Allpass L"), vec![]), ("Allpass H", ty("Allpass H"), vec![])] {
+        for mode in 1..5 {
+            let mut sets = [band(0, kind, 1000.0, 12.0, 1.0), extra.clone()].concat();
+            sets.extend([(hp(0, 0), 100.0), (g::PROCESSING_MODE, mode as f32)]);
+            let out = hear(&sets, 1000.0, a, 0.5);
+            let (tone, second) = (level(&out, 1000.0), level(&out, 2000.0));
+            println!("{name:<20}{mode:>5}{:>9.2}{:>9.2}", db(tone), db(second));
+            near(second, COEFFICIENTS[0] * tone * tone / 2.0, 0.04, name);
+            assert!((db(tone) - db(a)).abs() < 0.05, "{name}, mode {mode}: the EQ is not left out");
+        }
+    }
 }
 
 #[test]
@@ -369,6 +400,30 @@ fn h9_main_output_harmonics_shape_the_signal_after_the_output_gain() {
         let want = c * a.powi(order) / 2f64.powi(order - 1);
         assert!((level(&out, 500.0 * order as f64) - want).abs() < 0.03 * want + 1.2e-4, "harmonic {order}");
     }
+}
+
+/// One instance with both equals Drive alone followed by the harmonics alone, not the other order.
+#[test]
+fn h9_main_output_harmonics_come_after_drive() {
+    let x = sine(500.0, 0.5, 24000);
+    let input = [x.clone(), x];
+    let (drive, harmonics) = ([(g::DRIVE, 0.4)], [(hp_out(0), 60.0), (hp_out(1), 40.0)]);
+    let both = render(&mut plugin(&[&drive[..], &harmonics].concat()), &input);
+    let driven = render(&mut plugin(&drive), &input);
+    let in_order = render(&mut plugin(&harmonics), &driven);
+    let shaped = render(&mut plugin(&harmonics), &input);
+    let swapped = render(&mut plugin(&drive), &shaped);
+    let off = |other: &[Vec<f32>]| both[0][12000..].iter().zip(&other[0][12000..]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    println!("one instance is {:.1e} from Drive then harmonics, {:.1e} from harmonics then Drive", off(&in_order), off(&swapped));
+    assert!(off(&in_order) < 1.0e-5 && off(&swapped) > 1.0e-3);
+}
+
+#[test]
+fn h9_each_channel_gets_the_main_harmonics_of_its_own_signal() {
+    let out = render(&mut plugin(&[(hp_out(0), 100.0)]), &[sine(1000.0, 0.5, 24000), sine(700.0, 0.25, 24000)]);
+    near(level(&out[0], 2000.0), COEFFICIENTS[0] * 0.25 / 2.0, 0.03, "left");
+    near(level(&out[1], 1400.0), COEFFICIENTS[0] * 0.0625 / 2.0, 0.03, "right");
+    assert!(level(&out[0], 1400.0) < 1.0e-4 && level(&out[1], 2000.0) < 1.0e-4, "one channel is heard in the other");
 }
 
 /// Every frequency the output holds between 20 Hz and 20 kHz that is no harmonic of the input.
@@ -530,6 +585,21 @@ fn h12_moving_the_frequency_or_q_of_a_sounding_band_moves_its_range_without_a_cl
     assert!(clicks.is_empty(), "{clicks:?}");
 }
 
+#[test]
+fn h12_harmonics_follow_the_band_to_its_new_frequency() {
+    let mut sets = band(0, 0, 1000.0, 0.0, 8.0);
+    sets.push((hp(0, 0), 100.0));
+    let mut p = plugin(&sets);
+    let x = sine(4000.0, 0.5, 48000);
+    let full = COEFFICIENTS[0] * 0.25 / 2.0;
+    let mut second = |freq: f32| {
+        set(&mut p, &[(bp(0, bk::FREQ), freq)]);
+        level(&render(&mut p, &[x.clone(), x.clone()])[0], 8000.0)
+    };
+    assert!(second(1000.0) < 0.01 * full);
+    near(second(4000.0), full, 0.05, "the 2nd of a 4 kHz tone after the band moved there");
+}
+
 fn busy() -> Sets {
     let mut sets = [band(0, 0, 900.0, 4.0, 2.0), band(1, 3, 60.0, 0.0, 0.7), band(2, 2, 7000.0, 3.0, 0.7)].concat();
     sets.extend([(hp(0, 0), 80.0), (hp(1, 1), 50.0), (hp(2, 3), 100.0), (bp(2, bk::STEREO), 5.0), (hp_out(0), 30.0), (hp_out(2), 70.0)]);
@@ -554,6 +624,23 @@ fn h13_harmonics_recover_from_nan_and_reset_forgets_everything() {
     let want = render(&mut clean, &noise(0.4, 72000));
     let off = (60000..72000).map(|i| (after[0][i] - want[0][i]).abs()).fold(0.0, f32::max);
     assert!(off < 1.0e-3, "one second after the burst the output is still {off} off");
+}
+
+#[test]
+fn h13_switched_off_and_on_no_old_audio_comes_back() {
+    let loud = noise(0.5, 48000);
+    let silence = vec![vec![0.0f32; 24000]; 2];
+    for (name, index) in [("band", hp(0, 0)), ("main", hp_out(0))] {
+        let mut p = plugin(&[band(0, 0, 1000.0, 0.0, 1.0), vec![(index, 60.0)]].concat());
+        render(&mut p, &loud);
+        set(&mut p, &[(index, 0.0)]);
+        // Ends inside the latency fade, so the delay line holds the loud signal when it is switched off.
+        render(&mut p, &loud.clone().map(|c| c[..2048].to_vec()));
+        render(&mut p, &silence);
+        set(&mut p, &[(index, 60.0)]);
+        let peak = render(&mut p, &silence).iter().flatten().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak < 1.0e-4, "{name}: a peak of {peak} came back");
+    }
 }
 
 /// No allocation, denormal, wrong tail, latency or reset with harmonics on.
