@@ -145,7 +145,7 @@ Other sources of latency, added together and reported to the host:
 | Resonance suppressor on (DEPTH above 0%) | 2047 samples at rates up to 50 kHz (about 43 ms at 48 kHz); 4095 up to 100 kHz; 8191 above |
 | Lookahead (GLB on, or any dynamic band with AHEAD above 0) | a fixed 20 ms, whatever the time set |
 | DRIVE above 0 | the delay of its internal 2x oversampler (small) |
-| Harmonics: any amount above 0, on a band or on the main output | 52 samples for the bands together, and 52 for the main output |
+| Harmonics: any amount above 0, on a band or on the main output | 55 samples for the bands together, and 55 for the main output |
 | 2x OVERSAMPLE | the oversampler's delay; the other delays then count at the doubled rate |
 
 When the latency changes, OpenEQ fades the output down, switches, stays silent for the new delay and fades back in, so a mode change while playing gives a short gap. Hosts that compensate plug-in delay re-align automatically; some only do so when playback restarts.
