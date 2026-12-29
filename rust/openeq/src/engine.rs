@@ -620,7 +620,8 @@ impl Engine {
         self.update_split_flags(&params);
         let wanted = self.read_latency_config(&params, solo, values);
         self.latch_latency_config(wanted);
-        self.latency_primed = true;
+        // Not primed: the next block latches the configuration again, so a reset in between (the LV2
+        // shell resets after a restore's second load) cannot leave split off with the latency on.
         self.latency_switch_pending = false;
         if self.latched.mode != 0 {
             self.linear_phase.set_expected_order(self.latched.lp_order);
