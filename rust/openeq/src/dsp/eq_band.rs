@@ -271,7 +271,13 @@ impl EqBand {
         self.ultra
     }
     pub fn set_digital_plus_steps(&mut self, steps: i32) {
-        self.digital_plus_steps = steps.clamp(0, 4);
+        let steps = steps.clamp(0, 4);
+        if steps != self.digital_plus_steps {
+            self.digital_plus_steps = steps;
+            // `apply_if_changed` returns early for unchanged frequency, gain, Q and type, and does
+            // not look at the steps: forget the design so the next one carries the new stages.
+            self.coefficients_ready = false;
+        }
     }
     pub fn digital_plus_steps(&self) -> i32 {
         self.digital_plus_steps
@@ -1208,6 +1214,26 @@ mod tests {
         let c = b.coeffs.iter().chain(&b.dd_coefficients).flatten().map(|x| x.to_bits()).chain(lanes).collect();
         let fields = [b.applied_frequency, b.applied_gain, b.applied_q].map(f32::to_bits);
         (c, b.active_stage_count, fields, b.applied_slope, b.coefficients_ready, format!("{:?} {:?}", b.applied_type, b.design_key))
+    }
+
+    /// Digital+ changes the stages at the same frequency, gain, Q and type: the band must design them
+    /// then, not keep the stages it had (a band made for the defaults, then given Digital+, did not).
+    #[test]
+    fn digital_plus_steps_redesign_at_unchanged_inputs() {
+        let mut b = EqBand::default();
+        b.prepare(48_000.0);
+        assert!(b.apply_if_changed(FilterType::Bell, 1_000.0, 6.0, 1.0, 12));
+        let plain = b.active_stage_count;
+        b.set_digital_plus_steps(2);
+        assert!(
+            b.apply_if_changed(FilterType::Bell, 1_000.0, 6.0, 1.0, 12),
+            "no redesign for new steps"
+        );
+        assert!(b.active_stage_count > plain, "the stages for Digital+ are missing");
+        assert!(
+            !b.apply_if_changed(FilterType::Bell, 1_000.0, 6.0, 1.0, 12),
+            "an unchanged design is designed again"
+        );
     }
 
     /// A band given its twin's design ends as the band that designs it: copied for the twin's own
