@@ -5,7 +5,7 @@
 use super::halfband::{Halfband, LINEAR_LATENCY};
 use super::response_model::StereoMode;
 use super::smooth::Smoothed;
-use openplugin::dsp::{design_kaiser, FirKind, Svf, SvfMode};
+use openplugin::dsp::{design_kaiser, FirKind};
 
 /// Base samples between control updates.
 const CHUNK: usize = 64;
@@ -109,13 +109,88 @@ fn added(x: f32, [c2, c3, c4, c5, linear]: [f32; 5], parallel: bool) -> f32 {
     rail(x + g) - if parallel { rail(x) } else { x }
 }
 
-/// One channel of the shaper.
+/// One range filter: the SDK's `Svf` to the last bit, but open, so that several run side by side.
 #[derive(Clone, Copy, Default)]
+struct Filter {
+    /// a1, a2, a3, then the shares of the input, the band pass and the low pass in the output.
+    c: [f64; 6],
+    state: [f64; 2],
+}
+
+impl Filter {
+    fn tune(&mut self, range: Range, rate: f64, frequency: f32, q: f32) {
+        let fs = rate as f32 as f64;
+        let g = (std::f64::consts::PI * (frequency as f64).clamp(1.0, 0.499 * fs) / fs).tan();
+        let q = if range == Range::Around { q } else { std::f32::consts::FRAC_1_SQRT_2 };
+        let k = 1.0 / (q as f64).clamp(0.01, 1000.0);
+        let [x, band, low] = match range {
+            Range::Whole => return,
+            Range::Below => [0.0, 0.0, 1.0],
+            Range::Above => [1.0, -k, -1.0],
+            Range::Around => [0.0, k, 0.0],
+        };
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        self.c = [a1, a2, g * a2, x, band, low];
+    }
+}
+
+/// A filter, the samples it runs over and the gain of its input, undone at its output.
+type Job<'a> = (&'a mut Filter, &'a mut [f32], f32);
+
+/// Up to `N` filters in step: one alone waits for its last result at every sample.
+#[inline(never)]
+fn filter_lines<const N: usize>(jobs: &mut [Option<Job>]) {
+    let flush = |v: f64| if v.abs() < 1.0e-30 { 0.0 } else { v };
+    let mut block = [[0.0f32; N]; 2 * CHUNK];
+    let mut c = [[0.0f64; N]; 6];
+    let [mut s1, mut s2] = [[0.0f64; N]; 2];
+    let mut scale = [1.0f32; N];
+    let mut n = 0;
+    for (k, (filter, line, gain)) in jobs.iter().flatten().take(N).enumerate() {
+        c.iter_mut().zip(filter.c).for_each(|(to, c)| to[k] = c);
+        [s1[k], s2[k]] = filter.state;
+        scale[k] = *gain;
+        n = line.len().min(2 * CHUNK);
+        block.iter_mut().zip(line.iter()).for_each(|(x, &v)| x[k] = v);
+    }
+    let [a1, a2, a3, m0, m1, m2] = c;
+    let rise = scale.map(|s| 1.0 / s);
+    for x in &mut block[..n] {
+        for k in 0..N {
+            let v = x[k] * scale[k];
+            let v = if v.is_finite() { v as f64 } else { 0.0 };
+            let v3 = v - s2[k];
+            let v1 = a1[k] * s1[k] + a2[k] * v3;
+            let v2 = s2[k] + a2[k] * s1[k] + a3[k] * v3;
+            let y = flush(m0[k] * v + m1[k] * v1 + m2[k] * v2);
+            let sane = y.abs() <= f32::MAX as f64;
+            s1[k] = if sane { flush(2.0 * v1 - s1[k]) } else { 0.0 };
+            s2[k] = if sane { flush(2.0 * v2 - s2[k]) } else { 0.0 };
+            x[k] = if sane { y as f32 } else { 0.0 } * rise[k];
+        }
+    }
+    for (k, (filter, line, _)) in jobs.iter_mut().flatten().take(N).enumerate() {
+        filter.state = [s1[k], s2[k]];
+        line.iter_mut().zip(&block).for_each(|(v, x)| *v = x[k]);
+    }
+}
+
+/// One channel of the shaper.
+#[derive(Clone)]
 struct Shaper {
-    /// The newest inputs, oldest first.
-    past: [f32; UP - 1],
+    /// The newest inputs, oldest first, then the chunk's.
+    line: Line,
     /// The DC of what it adds.
     dc: f64,
+}
+
+type Line = [f32; UP - 1 + 2 * CHUNK];
+
+impl Default for Shaper {
+    fn default() -> Self {
+        Self { line: [0.0; UP - 1 + 2 * CHUNK], dc: 0.0 }
+    }
 }
 
 /// The part of the signal a lane takes its harmonics from.
@@ -164,12 +239,14 @@ struct Lane {
     amounts: [Smoothed; 4],
     engage: Smoothed,
     gain: [f32; 2],
-    filter: [Svf; 2],
+    filter: [Filter; 2],
     tuned: Option<(u32, u32)>,
-    /// Q when the filters started, and how far it has fallen since (see `signal`).
+    /// Q when the filters started, and how far it has fallen since (see `process`).
     q_start: f32,
     q_fall: f32,
     shaper: [Shaper; 2],
+    /// The chunk's gains and coefficients; None while the lane adds nothing.
+    run: Option<Run>,
     /// The filters and shapers missed samples since they last ran.
     stale: bool,
 }
@@ -248,8 +325,28 @@ impl Harmonics {
             let [over_l, over_r] = &self.over;
             let [wet_l, wet_r] = &mut self.wet;
             for (lane, s) in self.lanes.iter_mut().zip(settings) {
-                if let Some(run) = lane.update(s, stereo, 2.0 * self.sample_rate, n, self.snap, self.parallel) {
-                    lane.run(run, [&over_l[..2 * n], &over_r[..2 * n]], [&mut wet_l[new.clone()], &mut wet_r[new.clone()]], &self.grid, self.dc_step);
+                lane.run = lane.update(s, stereo, 2.0 * self.sample_rate, n, self.snap, self.parallel);
+                if lane.run.is_some() {
+                    lane.listen(&over_l[..2 * n], &over_r[..2 * n]);
+                }
+            }
+            let mut ringing = self.lanes.iter_mut().filter(|l| l.run.is_some() && l.range != Range::Whole).flat_map(|l| {
+                // The band pass scales its output by 1 / Q, a jump for each step of Q: its input takes the step.
+                let (count, fall) = (signals(l.mode), l.q_fall);
+                l.filter.iter_mut().zip(&mut l.shaper).take(count).map(move |(f, s)| (f, &mut s.line[UP - 1..UP - 1 + 2 * n], fall))
+            });
+            loop {
+                let mut jobs: [Option<Job>; 8] = std::array::from_fn(|_| ringing.next());
+                match jobs.iter().flatten().count() {
+                    0 => break,
+                    1..=2 => filter_lines::<2>(&mut jobs),
+                    3..=4 => filter_lines::<4>(&mut jobs),
+                    _ => filter_lines::<8>(&mut jobs),
+                }
+            }
+            for lane in self.lanes.iter_mut().take(settings.len()) {
+                if let Some(run) = lane.run {
+                    lane.shape(run, [&mut wet_l[new.clone()], &mut wet_r[new.clone()]], &self.grid, self.dc_step);
                 }
             }
             self.snap = false;
@@ -274,6 +371,7 @@ impl Harmonics {
 }
 
 /// Start values and steps per oversampled sample of one chunk.
+#[derive(Clone, Copy)]
 struct Run {
     coefficients: [f32; 5],
     coefficient_step: [f32; 5],
@@ -296,7 +394,6 @@ impl Lane {
         let mode = if stereo { s.mode } else { StereoMode::Left };
         if idle {
             if self.range != s.range {
-                self.filter = [Svf::new(), Svf::new()];
                 self.tuned = None;
             }
             self.range = s.range;
@@ -332,7 +429,7 @@ impl Lane {
         }
         if std::mem::take(&mut self.stale) {
             self.shaper = Default::default();
-            self.filter.iter_mut().for_each(Svf::reset);
+            self.filter.iter_mut().for_each(|f| f.state = [0.0; 2]);
             (self.tuned, self.q_fall) = (None, 1.0);
         }
         let key = (s.frequency.to_bits(), s.q.to_bits());
@@ -343,16 +440,7 @@ impl Lane {
             if self.range == Range::Around {
                 self.q_fall = self.q_start / s.q;
             }
-            let butterworth = std::f32::consts::FRAC_1_SQRT_2;
-            let tune = match self.range {
-                Range::Whole => None,
-                Range::Below => Some((SvfMode::LowPass, butterworth)),
-                Range::Above => Some((SvfMode::HighPass, butterworth)),
-                Range::Around => Some((SvfMode::BandPass, s.q)),
-            };
-            if let Some((mode, q)) = tune {
-                self.filter.iter_mut().for_each(|f| f.configure(mode, rate as f32, s.frequency, q, 0.0));
-            }
+            self.filter.iter_mut().for_each(|f| f.tune(self.range, rate, s.frequency, s.q));
         }
         let steps = 2.0 * n as f32;
         Some(Run {
@@ -364,27 +452,52 @@ impl Lane {
         })
     }
 
-    fn run(&mut self, run: Run, [xl, xr]: [&[f32]; 2], [yl, yr]: [&mut [[f32; FINE]]; 2], grid: &Grid, dc_step: f64) {
-        let pairs = || xl.iter().zip(xr);
-        let mix = |to: &mut [f32; FINE], d: [f32; FINE], sign: f32| to.iter_mut().zip(d).for_each(|(y, d)| *y += sign * d);
+    /// Puts the chunk of the mode's signals behind the inputs its shapers remember.
+    fn listen(&mut self, xl: &[f32], xr: &[f32]) {
+        let [a, b] = &mut self.shaper;
+        fn put(to: &mut Shaper, x: impl Iterator<Item = f32>) {
+            to.line[UP - 1..].iter_mut().zip(x).for_each(|(to, x)| *to = x);
+        }
+        let mid = || xl.iter().zip(xr).map(|(l, r)| 0.5 * (l + r));
+        let side = || xl.iter().zip(xr).map(|(l, r)| 0.5 * (l - r));
         match self.mode {
-            StereoMode::Left => self.signal(0, &run, xl.iter().copied(), grid, dc_step, |i, d| mix(&mut yl[i], d, 1.0)),
-            StereoMode::Right => self.signal(0, &run, xr.iter().copied(), grid, dc_step, |i, d| mix(&mut yr[i], d, 1.0)),
+            StereoMode::Left => put(a, xl.iter().copied()),
+            StereoMode::Right => put(a, xr.iter().copied()),
+            StereoMode::Mid => put(a, mid()),
+            StereoMode::Side => put(a, side()),
             StereoMode::Stereo => {
-                self.signal(0, &run, xl.iter().copied(), grid, dc_step, |i, d| mix(&mut yl[i], d, 1.0));
-                self.signal(1, &run, xr.iter().copied(), grid, dc_step, |i, d| mix(&mut yr[i], d, 1.0));
+                put(a, xl.iter().copied());
+                put(b, xr.iter().copied());
+            }
+            StereoMode::MidSide => {
+                put(a, mid());
+                put(b, side());
+            }
+        }
+    }
+
+    /// Shapes the lane's signals and adds what that added to the outputs.
+    fn shape(&mut self, run: Run, [yl, yr]: [&mut [[f32; FINE]]; 2], grid: &Grid, dc_step: f64) {
+        let [a, b] = &mut self.shaper;
+        let mix = |to: &mut [f32; FINE], d: [f32; FINE], sign: f32| to.iter_mut().zip(d).for_each(|(y, d)| *y += sign * d);
+        let n = yl.len();
+        match self.mode {
+            StereoMode::Left => a.shape(0, &run, n, grid, dc_step, |i, d| mix(&mut yl[i], d, 1.0)),
+            StereoMode::Right => a.shape(0, &run, n, grid, dc_step, |i, d| mix(&mut yr[i], d, 1.0)),
+            StereoMode::Stereo => {
+                a.shape(0, &run, n, grid, dc_step, |i, d| mix(&mut yl[i], d, 1.0));
+                b.shape(1, &run, n, grid, dc_step, |i, d| mix(&mut yr[i], d, 1.0));
             }
             StereoMode::Mid | StereoMode::Side | StereoMode::MidSide => {
-                let mut next = 0;
                 if self.mode != StereoMode::Side {
-                    self.signal(0, &run, pairs().map(|(l, r)| 0.5 * (l + r)), grid, dc_step, |i, d| {
+                    a.shape(0, &run, n, grid, dc_step, |i, d| {
                         mix(&mut yl[i], d, 1.0);
                         mix(&mut yr[i], d, 1.0);
                     });
-                    next = 1;
                 }
                 if self.mode != StereoMode::Mid {
-                    self.signal(next, &run, pairs().map(|(l, r)| 0.5 * (l - r)), grid, dc_step, |i, d| {
+                    let (k, side) = if self.mode == StereoMode::Side { (0, a) } else { (1, b) };
+                    side.shape(k, &run, n, grid, dc_step, |i, d| {
                         mix(&mut yl[i], d, 1.0);
                         mix(&mut yr[i], d, -1.0);
                     });
@@ -392,34 +505,43 @@ impl Lane {
             }
         }
     }
+}
 
-    /// Isolates and shapes the lane's signal `k`, and hands on what the shaping added.
+/// How many signals a stereo mode has.
+fn signals(mode: StereoMode) -> usize {
+    1 + usize::from(matches!(mode, StereoMode::Stereo | StereoMode::MidSide))
+}
+
+impl Shaper {
+    /// Shapes the `n` new samples of the line with the lane's gain `k`, hands on what the shaping
+    /// added, and keeps the newest inputs for the next chunk.
     #[inline(always)]
-    fn signal(&mut self, k: usize, run: &Run, input: impl Iterator<Item = f32>, grid: &Grid, dc_step: f64, mut add: impl FnMut(usize, [f32; FINE])) {
-        let whole = self.range == Range::Whole;
-        let moving = run.coefficient_step != [0.0; 5];
-        // Locals, so the loops keep them in registers.
-        let (mut filter, Shaper { past, mut dc }) = (self.filter[k].clone(), self.shaper[k]);
-        let (mut c, mut gain) = (run.coefficients, run.gain[k]);
-        // The band pass scales its output by 1 / Q, a jump for each step of Q: its input takes the step.
-        let (fall, rise) = (self.q_fall, 1.0 / self.q_fall);
-        let mut line = [0.0; UP - 1 + 2 * CHUNK];
-        line[..UP - 1].copy_from_slice(&past);
-        let mut n = 0;
-        for (to, x) in line[UP - 1..].iter_mut().zip(input) {
-            *to = if whole { x } else { filter.process_sample(x * fall) * rise };
-            n += 1;
+    fn shape(&mut self, k: usize, run: &Run, n: usize, grid: &Grid, dc_step: f64, add: impl FnMut(usize, [f32; FINE])) {
+        // Two loops: in a shared one the main output paid for the bands' second limiter.
+        if run.parallel {
+            self.shape_as::<true>(k, run, n, grid, dc_step, add)
+        } else {
+            self.shape_as::<false>(k, run, n, grid, dc_step, add)
         }
-        for (i, x) in line[..UP - 1 + n].windows(UP).enumerate() {
+    }
+
+    #[inline(always)]
+    fn shape_as<const PARALLEL: bool>(&mut self, k: usize, run: &Run, n: usize, grid: &Grid, dc_step: f64, mut add: impl FnMut(usize, [f32; FINE])) {
+        let moving = run.coefficient_step != [0.0; 5];
+        // Locals, so the loop keeps them in registers.
+        let (mut c, mut gain, mut dc) = (run.coefficients, run.gain[k], self.dc);
+        // In a loop of its own: the next one needs the registers.
+        let mut points = [[0.0; FINE]; 2 * CHUNK];
+        points.iter_mut().zip(self.line[..UP - 1 + n].windows(UP)).for_each(|(p, x)| *p = grid.points(x));
+        for (i, &(mut d)) in points[..n].iter().enumerate() {
             if moving {
                 for (c, step) in c.iter_mut().zip(run.coefficient_step) {
                     *c += step;
                 }
             }
             gain += run.gain_step[k];
-            let mut d = grid.points(x);
             for d in &mut d {
-                *d = added(*d, c, run.parallel);
+                *d = added(*d, c, PARALLEL);
             }
             let mean = d.iter().sum::<f32>() / FINE as f32;
             let blocked = dc as f32;
@@ -429,10 +551,8 @@ impl Lane {
             }
             add(i, d);
         }
-        let mut past = [0.0; UP - 1];
-        past.copy_from_slice(&line[n..n + UP - 1]);
-        self.filter[k] = filter;
-        self.shaper[k] = Shaper { past, dc: if dc.is_finite() { dc } else { 0.0 } };
+        self.line.copy_within(n..n + UP - 1, 0);
+        self.dc = if dc.is_finite() { dc } else { 0.0 };
     }
 }
 
@@ -452,16 +572,61 @@ mod tests {
         ([1.0, 1.0, 1.0, 1.0], [0.86387223, -0.12175035, -0.08599183, -0.22787552, -0.035467103, 0.74427927, 0.1271863, 0.5110629, -0.29166946, -0.1694507]),
     ];
 
+    #[test]
+    fn the_filters_side_by_side_are_the_sdks_to_the_last_bit() {
+        use openplugin::dsp::{Svf, SvfMode};
+        let mut seed = 1u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        for count in 1..=8 {
+            let mut ours = [Filter::default(); 8];
+            let mut theirs: [Svf; 8] = std::array::from_fn(|_| Svf::new());
+            for chunk in 0..200 {
+                let n = 1 + (random() * 127.0) as usize;
+                let mut lines = [[0.0f32; 2 * CHUNK]; 8];
+                let mut want = lines;
+                let mut scale = [1.0; 8];
+                for k in 0..count {
+                    if chunk % 7 == 0 {
+                        let (range, mode) = [(Range::Below, SvfMode::LowPass), (Range::Above, SvfMode::HighPass), (Range::Around, SvfMode::BandPass)][(random() * 3.0) as usize];
+                        let (rate, f, q) = (88200.0 + 300000.0 * random(), 20.0 * 1000f32.powf(random()), 0.025 * 1600f32.powf(random()));
+                        ours[k].tune(range, rate as f64, f, q);
+                        theirs[k].configure(mode, rate, f, if range == Range::Around { q } else { std::f32::consts::FRAC_1_SQRT_2 }, 0.0);
+                    }
+                    scale[k] = 0.1 + 3.0 * random();
+                    let level = [1.0, 0.0, 1.0e-20, f32::MAX][if chunk % 5 == 0 { (random() * 4.0) as usize } else { 0 }];
+                    for (x, y) in lines[k][..n].iter_mut().zip(&mut want[k]) {
+                        *x = if random() < 0.002 { [f32::NAN, f32::INFINITY][(random() * 2.0) as usize] } else { level * (2.0 * random() - 1.0) };
+                        *y = theirs[k].process_sample(*x * scale[k]) * (1.0 / scale[k]);
+                    }
+                }
+                let mut jobs: [Option<Job>; 8] = [const { None }; 8];
+                for (((job, f), line), scale) in jobs.iter_mut().zip(&mut ours).zip(&mut lines).zip(scale).take(count) {
+                    *job = Some((f, &mut line[..n], scale));
+                }
+                match count {
+                    1..=2 => filter_lines::<2>(&mut jobs),
+                    3..=4 => filter_lines::<4>(&mut jobs),
+                    _ => filter_lines::<8>(&mut jobs),
+                }
+                assert_eq!(lines.map(|l| l.map(f32::to_bits)), want.map(|l| l.map(f32::to_bits)), "{count} filters, chunk {chunk}");
+            }
+        }
+    }
+
     /// What a lane on the whole signal adds to `x`, given at the lanes' rate and returned in line
     /// with it, `Grid::DELAY` samples shorter.
     fn stage(x: &[f64], amounts: [f32; 4], parallel: bool, rate: f64) -> Vec<f64> {
         let grid = Grid::new();
         let run = Run { coefficients: coefficients(amounts, parallel), coefficient_step: [0.0; 5], gain: [1.0; 2], gain_step: [0.0; 2], parallel };
         let dc_step = 1.0 - (-TAU * DC_HZ / rate).exp();
-        let mut lane = Lane::default();
+        let mut shaper = Shaper::default();
         let mut points = vec![[0.0; FINE]; DOWN - 1];
         for x in x.chunks(2 * CHUNK) {
-            lane.signal(0, &run, x.iter().map(|&x| x as f32), &grid, dc_step, |_, d| points.push(d));
+            shaper.line[UP - 1..].iter_mut().zip(x).for_each(|(to, &x)| *to = x as f32);
+            shaper.shape(0, &run, x.len(), &grid, dc_step, |_, d| points.push(d));
         }
         points.windows(DOWN).skip(Grid::DELAY).map(|p| grid.mean(p) as f64).collect()
     }
