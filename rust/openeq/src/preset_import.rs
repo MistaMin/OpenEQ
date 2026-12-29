@@ -135,6 +135,7 @@ pub fn import(json: &str, cur: &[f32]) -> Result {
     for band in 0..NUM_BANDS {
         let pre = format!("Band{} ", band + 1);
         let v = |k: &str, f: f64| value(&format!("{pre}{k}"), f);
+        b.clear_harmonics(band); // the file has none
         if v("Used", 0.0) <= 0.5 {
             b.set(bp(band, bk::SHOWN), 0.0);
             b.set(bp(band, bk::ACTIVE), 0.0);
@@ -212,6 +213,7 @@ mod tests {
         assert!(r.edits.contains(&Edit { index: bp(0, bk::TYPE), value: 0.0 })); // slot 3 is Bell
         assert!(r.edits.contains(&Edit { index: bp(0, bk::GAIN), value: 6.0 }));
         assert!(r.edits.contains(&Edit { index: bp(1, bk::ACTIVE), value: 0.0 }));
+        assert!(r.edits.contains(&Edit { index: crate::params::hp(0, 1), value: 0.0 }));
     }
 
     #[test]
