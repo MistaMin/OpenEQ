@@ -147,6 +147,11 @@ fn h4_each_amount_raises_its_own_harmonic_by_the_polynomials_level() {
     }
 }
 
+/// What a band pass at 1 kHz leaves of a tone at `f`.
+fn band_pass(q: f64, f: f64) -> f64 {
+    1.0 / (1.0 + (q * (f / 1000.0 - 1000.0 / f)).powi(2)).sqrt()
+}
+
 #[test]
 fn h5_every_type_takes_its_harmonics_from_its_own_range() {
     const BELOW: [&str; 13] = ["Low Shelf", "Low Pass", "Brickwall LP", "E LP", "E LS", "BritN LS", "250 LS", "VT LP", "VT LS", "Tone Low", "Blue Low", "G LS", "G LP"];
@@ -173,9 +178,50 @@ fn h5_every_type_takes_its_harmonics_from_its_own_range() {
         } else if WHOLE.contains(name) {
             low > 0.9 && mid > 0.9 && high > 0.9
         } else {
-            mid > 0.8 && low < 0.12 && high < 0.12
+            // These two design far wider bells than the rest: held to a band pass of that Q, squared as the 2nd is.
+            let [below, above] = match *name {
+                "E Low Bell" => [100.0, 8000.0].map(|f| band_pass(0.3, f).powi(2) + 0.01),
+                "E High Bell" => [100.0, 8000.0].map(|f| band_pass(0.2, f).powi(2) + 0.01),
+                _ => [0.12; 2],
+            };
+            mid > 0.8 && low < below && high < above
         };
         assert!(ok, "{name}: {low} {mid} {high}");
+    }
+}
+
+/// Some types design a band of another Q than the knob's: the range is as wide as that band.
+#[test]
+fn h5_the_range_is_as_wide_as_the_band() {
+    let a = 0.5;
+    let widths = [
+        ("Bell", 0.5, 0.5),
+        ("Bell", 2.0, 2.0),
+        ("Bell", 8.0, 8.0),
+        ("Sword", 1.0, 2.0),
+        ("E LMF", 2.0, 1.8),
+        ("E HMF", 2.0, 2.2),
+        ("250 Bell", 2.0, 1.6),
+        ("VT LMF", 2.0, 1.6),
+        ("VT HMF", 2.0, 2.4),
+        // Fixed curves: the knob does not reach them.
+        ("G LMF", 2.0, 0.35),
+        ("E Low Bell", 2.0, 0.3),
+        ("E High Bell", 2.0, 0.2),
+    ];
+    println!("type            Q knob  Q of the band   tone  share the range passes  a band pass of that Q");
+    for (name, knob, q) in widths {
+        let ty = FILTER_TYPES.iter().position(|n| *n == name).unwrap();
+        let mut sets = band(0, ty, 1000.0, 0.0, knob);
+        sets.push((hp(0, 0), 100.0));
+        for f in [250.0, 1500.0] {
+            let out = hear(&sets, f, a, 0.3);
+            let a = level(&out, f);
+            let got = (level(&out, 2.0 * f) / (COEFFICIENTS[0] * a * a / 2.0)).sqrt();
+            let want = band_pass(q, f);
+            println!("{name:<16}{knob:>5} {q:>14} {f:>6} {got:>23.3} {want:>22.3}");
+            assert!((got - want).abs() < 0.005, "{name} at Q {knob}, {f} Hz: {got} instead of {want}");
+        }
     }
 }
 
