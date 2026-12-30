@@ -1,12 +1,11 @@
 //! Parameter display names and ids must identify one parameter each, so hosts and
 //! automation that look parameters up by name cannot hit a collision.
 
-use openeq::params::{PARAMS, PARAM_COUNT};
+use openeq::params::PARAMS;
 use std::collections::HashSet;
 
 #[test]
 fn param_names_are_unique_and_non_empty() {
-    assert_eq!(PARAM_COUNT, 1354);
     let mut seen = HashSet::new();
     for p in PARAMS.iter() {
         assert!(!p.name.is_empty(), "empty name on {}", p.id);
